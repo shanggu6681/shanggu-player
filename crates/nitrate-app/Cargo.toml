@@ -1,0 +1,51 @@
+[package]
+# Package name on crates.io; the binary keeps the product name.
+name = "shanggu-player"
+description = "Shanggu Player: a frameless libmpv player with a Quark-style playlist, three view modes, playlists, history and incognito browsing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["media-player", "video", "mpv", "player", "d3d11"]
+categories = ["multimedia::video", "multimedia::audio"]
+include = [
+    "/src/**",
+    "/build.rs",
+    "/nitrate.rc",
+    "/nitrate.ico",
+    "/Cargo.toml",
+    "/README.md",
+    "/LICENSE",
+]
+
+[[bin]]
+name = "shanggu-player"
+path = "src/main.rs"
+
+[dependencies]
+nitrate-mpv.workspace = true
+nitrate-ui.workspace = true
+winit = "0.30.13"
+
+[target.'cfg(windows)'.dependencies]
+nitrate-update.workspace = true
+png = "0.18.1"
+rfd = { version = "0.18.0", default-features = false }
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3.0.12"
