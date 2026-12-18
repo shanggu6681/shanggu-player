@@ -5,6 +5,8 @@
 #[cfg(windows)]
 mod d3d;
 #[cfg(windows)]
+mod ai_tools;
+#[cfg(windows)]
 mod player;
 #[cfg(windows)]
 mod update;
@@ -14,7 +16,7 @@ use std::process::ExitCode;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const HELP: &str = "\
-Shanggu Player: a fast media player for Windows, macOS and Linux.
+Shanggu Player: a minimal media player for Windows, macOS and Linux.
 
 Usage: shanggu-player [OPTIONS] [FILE]
 
@@ -165,7 +167,7 @@ fn show_error(message: &str) {
 
 #[cfg(not(windows))]
 fn play(_options: Options) -> ExitCode {
-    eprintln!("Shanggu Player runs on Windows only for now.");
+    eprintln!("Shanggu Player {VERSION} runs on Windows so far; macOS and Linux follow (docs/SPEC.md).");
     ExitCode::FAILURE
 }
 

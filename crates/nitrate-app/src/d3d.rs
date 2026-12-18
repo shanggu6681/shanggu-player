@@ -75,7 +75,7 @@ impl Presenter {
             let shared = shared.clone();
             let stats = stats.clone();
             std::thread::Builder::new()
-                .name("nitrate-render".into())
+                .name("shanggu-render".into())
                 .spawn(move || {
                     let hwnd = HWND(hwnd as *mut _);
                     match Renderer::new(hwnd, size, &mpv, shared.clone()) {
@@ -180,7 +180,7 @@ fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>, String> {
         D3DCompile(
             SHADER.as_ptr().cast(),
             SHADER.len(),
-            s!("nitrate-overlay"),
+            s!("shanggu-overlay"),
             None,
             None,
             entry,
@@ -387,7 +387,7 @@ impl Renderer {
             }
             if draw && self.size.0 > 0 && self.size.1 > 0 {
                 if let Err(e) = self.frame(req.snapshot) {
-                    eprintln!("nitrate: render failed: {e}");
+                    eprintln!("shanggu-player: render failed: {e}");
                     return;
                 }
                 stats.presents.fetch_add(1, Ordering::Relaxed);
@@ -405,7 +405,7 @@ impl Renderer {
         let r =
             unsafe { self.swap_chain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)) };
         if let Err(e) = r {
-            eprintln!("nitrate: ResizeBuffers failed: {e}");
+            eprintln!("shanggu-player: ResizeBuffers failed: {e}");
         }
     }
 
@@ -426,7 +426,7 @@ impl Renderer {
                 None => match self.create_layer(l) {
                     Ok(g) => g,
                     Err(e) => {
-                        eprintln!("nitrate: overlay texture failed: {e}");
+                        eprintln!("shanggu-player: overlay texture failed: {e}");
                         continue;
                     }
                 },

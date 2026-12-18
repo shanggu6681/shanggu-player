@@ -1,4 +1,4 @@
-//! Update checks for Shanggu Player: release discovery on GitHub, version order,
+//! Update checks for Nitrate: release discovery on GitHub, version order,
 //! channel choice, checksum verification and bounded HTTPS downloads.
 //!
 //! The parsing and selection logic has no I/O and is unit-tested. Network
@@ -171,7 +171,7 @@ impl Channel {
 }
 
 pub fn setup_name(v: &Version) -> String {
-    format!("nitrate-{v}-setup.exe")
+    format!("shanggu-player-{v}-setup.exe")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,7 +300,7 @@ fn fetch(url: &str, limit: usize) -> Result<Vec<u8>, Error> {
     let out = Command::new("curl")
         .args(["--fail", "--silent", "--show-error", "--location", "--max-time", "60"])
         .args(["--proto", "=https", "--proto-redir", "=https", "--max-filesize", &limit.to_string()])
-        .args(["--user-agent", concat!("nitrate/", env!("CARGO_PKG_VERSION")), url])
+        .args(["--user-agent", concat!("shanggu-player/", env!("CARGO_PKG_VERSION")), url])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -346,7 +346,7 @@ mod winhttp {
     }
 
     pub fn get(url: &str, limit: usize) -> Result<Vec<u8>, Error> {
-        let agent = wide(concat!("nitrate/", env!("CARGO_PKG_VERSION")));
+        let agent = wide(concat!("shanggu-player/", env!("CARGO_PKG_VERSION")));
         let u = wide(url);
         // SAFETY: every pointer passed below points into a live, NUL-terminated
         // buffer owned by this function; handles are wrapped in `H`.
@@ -488,18 +488,18 @@ mod tests {
         assert_eq!(stable.version, v("0.2.0"), "drafts, prereleases and releases without assets are skipped");
         assert!(pick(&v("0.3.0"), Channel::Beta, list.as_bytes()).unwrap().is_none(), "never a downgrade");
         assert!(pick(&cur, Channel::Beta, b"{oops").is_err());
-        let foreign = r#"[{"tag_name":"v1.0.0","prerelease":false,"draft":false,"assets":[{"name":"nitrate-1.0.0-setup.exe","browser_download_url":"https://evil.example/x"},{"name":"SHA256SUMS.txt","browser_download_url":"https://evil.example/y"}]}]"#;
+        let foreign = r#"[{"tag_name":"v1.0.0","prerelease":false,"draft":false,"assets":[{"name":"shanggu-player-1.0.0-setup.exe","browser_download_url":"https://evil.example/x"},{"name":"SHA256SUMS.txt","browser_download_url":"https://evil.example/y"}]}]"#;
         assert!(
             pick(&cur, Channel::Stable, foreign.as_bytes()).unwrap().is_none(),
-            "URLs outside Shanggu Player's releases are refused"
+            "URLs outside Nitrate's releases are refused"
         );
     }
 
     #[test]
     fn checksum_file() {
         let h = "a".repeat(64);
-        let sums = format!("{h}  nitrate-1.0.0-setup.exe\r\n{}  other.zip\n", "b".repeat(64));
-        assert_eq!(expected_hash(&sums, "nitrate-1.0.0-setup.exe").unwrap(), h);
+        let sums = format!("{h}  shanggu-player-1.0.0-setup.exe\r\n{}  other.zip\n", "b".repeat(64));
+        assert_eq!(expected_hash(&sums, "shanggu-player-1.0.0-setup.exe").unwrap(), h);
         assert!(expected_hash(&sums, "missing.exe").is_err());
         assert!(expected_hash(&format!("{h}  x\n{h}  x\n"), "x").is_err());
         assert!(expected_hash("short  x", "x").is_err());
@@ -517,7 +517,7 @@ mod tests {
 
     #[test]
     fn daily_stamp() {
-        let dir = std::env::temp_dir().join(format!("nitrate-update-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shanggu-update-test-{}", std::process::id()));
         let stamp = dir.join("update-check");
         let t0 = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         assert!(due(&stamp, t0));

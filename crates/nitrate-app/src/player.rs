@@ -7,8 +7,8 @@ use crate::d3d::{Presenter, Started};
 use crate::update;
 use nitrate_mpv::{EndReason, Event, Format, Libmpv, Mpv, Value};
 use nitrate_ui::{
-    Fonts, FavRow, Item, Layout, LoopMode, Menu, Playlist, ROWS, SettingsTab, SortKey, State, Tab, Target, Thumb,
-    View, ViewMode, row_index,
+    AiRow, Fonts, FavRow, Item, Layout, LoopMode, Menu, Playlist, ROWS, SettingsTab, SortKey, State, Tab, Target,
+    Thumb, View, ViewMode, row_index,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -43,6 +43,8 @@ enum UserEvent {
     UpdateStarted(Result<(), String>),
     Thumb(String, Thumb),
     Probe(String, f64),
+    /// Another launch handed us a file to play (重复打开视频 = 替换当前视频).
+    OpenPath(String),
 }
 
 // Observed property ids.
@@ -96,6 +98,11 @@ struct App {
     /// Session rule: the frame grows for wider pictures but never shrinks back,
     /// so the window stops jumping around while you flip through a list.
     fitted_once: bool,
+    /// Set at launch: the window is created hidden and only shown once the
+    /// frame has been fitted to the picture, so it never appears at the stock
+    /// size first and then snaps to the video's shape. The deadline is the
+    /// fallback for a launch with no file at all.
+    show_at: Option<Instant>,
     is_max: bool,
     max_saved: Option<(i32, i32, u32, u32)>,
     /// Where the mouse and the window were when the picture was pressed, so a
@@ -132,6 +139,8 @@ struct App {
     /// A manual resize just happened: the window size is written to the prefs
     /// shortly after, so it survives even a kill that never sends WM_CLOSE.
     prefs_due: Option<Instant>,
+    /// The modules read from `ai\tools.txt`, the file that lives outside the exe.
+    ai_tools: Vec<crate::ai_tools::AiTool>,
 }
 
 /* ------------------------------------------------------------ 小工具 */
@@ -150,6 +159,73 @@ fn data_dir() -> PathBuf {
     let _ = std::fs::create_dir_all(dir.join("thumbs"));
     let _ = std::fs::create_dir_all(dir.join("shots"));
     dir
+}
+
+/// Is another 上古播放器 already running? A named mutex is the cheapest way to
+/// tell — the kernel drops it when its owner exits, so a crash never leaves a
+/// stale "already running" behind.
+#[cfg(windows)]
+fn another_instance() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = "Local\\ShangguPlayer.SingleInstance\0".encode_utf16().collect();
+    // SAFETY: plain kernel object creation with a fixed name.
+    unsafe {
+        match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+            Ok(h) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(h);
+                    true
+                } else {
+                    // Held until the process ends: the handle is deliberately
+                    // not closed, that is what keeps the mutex alive.
+                    false
+                }
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn another_instance() -> bool {
+    false
+}
+
+/// Hands `path` to the running window through the `inbox` spool file.
+fn forward_open(dir: &Path, path: &str) -> bool {
+    let inbox = dir.join("inbox");
+    if std::fs::create_dir_all(&inbox).is_err() {
+        return false;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::fs::write(inbox.join(format!("open-{stamp}.txt")), path).is_ok()
+}
+
+/// 替换模式: the running window watches `inbox` and plays whatever lands there.
+fn spawn_inbox_watcher(dir: PathBuf, proxy: EventLoopProxy<UserEvent>) {
+    let _ = std::thread::Builder::new().name("shanggu-inbox".into()).spawn(move || {
+        let inbox = dir.join("inbox");
+        loop {
+            std::thread::sleep(Duration::from_millis(400));
+            let Ok(rd) = std::fs::read_dir(&inbox) else { continue };
+            let mut found: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            found.sort();
+            for f in found {
+                if let Ok(text) = std::fs::read_to_string(&f) {
+                    let p = text.trim().to_owned();
+                    if !p.is_empty() {
+                        let _ = proxy.send_event(UserEvent::OpenPath(p));
+                    }
+                }
+                let _ = std::fs::remove_file(&f);
+            }
+        }
+    });
 }
 
 fn is_media(p: &Path) -> bool {
@@ -352,6 +428,11 @@ pub fn run(options: Options) -> Result<(), String> {
     if options.mute {
         mpv.set_option("mute", "yes").map_err(|e| e.to_string())?;
     }
+    if std::env::var_os("QUARK_AUDIO").is_some() {
+        // Diagnostics: let mpv explain itself on stderr.
+        mpv.set_option("terminal", "yes").map_err(|e| e.to_string())?;
+        mpv.set_option("msg-level", "all=info,ao=v").map_err(|e| e.to_string())?;
+    }
     if options.pause {
         mpv.set_option("pause", "yes").map_err(|e| e.to_string())?;
     }
@@ -393,6 +474,21 @@ pub fn run(options: Options) -> Result<(), String> {
     state.playlists = load_lists(&dir.join("playlists.txt"));
     default_opts(&mut state);
     apply_prefs(&mut state, &dir);
+
+    // 重复打开视频: 替换当前视频 — the already running window takes the file
+    // and this process bows out. 新窗口 (the default) keeps its own window.
+    let replace_current = row_index("open_mode")
+        .and_then(|i| state.opts.get(i).copied())
+        .unwrap_or(0)
+        == 1;
+    if replace_current
+        && let Some(file) = options.file.as_deref()
+        && another_instance()
+        && forward_open(&dir, file)
+    {
+        return Ok(());
+    }
+    spawn_inbox_watcher(dir.clone(), proxy.clone());
     let mut app = App {
         options,
         mpv,
@@ -427,6 +523,7 @@ pub fn run(options: Options) -> Result<(), String> {
         video_w: 0.0,
         expect_w: None,
         fitted_once: false,
+        show_at: None,
         is_max: false,
         max_saved: None,
         stage_press: None,
@@ -445,7 +542,9 @@ pub fn run(options: Options) -> Result<(), String> {
         fav_press: None,
         volatile: std::collections::BTreeSet::new(),
         prefs_due: None,
+        ai_tools: Vec::new(),
     };
+    app.load_ai();
     app.request_missing_metadata();
     // Snapshot helpers: a fixed pointer and an open entry menu, for off-screen
     // shots where no real mouse can reach the window.
@@ -464,11 +563,39 @@ pub fn run(options: Options) -> Result<(), String> {
     if std::env::var_os("QUARK_SORT").is_some() {
         app.state.sort_open = true;
     }
+    // Snapshot aid: a scroll position, standing in for a wheel over the list.
+    if let Ok(v) = std::env::var("QUARK_SCROLL")
+        && let Ok(n) = v.trim().parse::<f32>()
+    {
+        app.state.scroll = n;
+    }
     // Hidden hooks used by the snapshot tests.
     if let Ok(v) = std::env::var("QUARK_LIST") {
         if let Ok(n) = v.trim().parse::<usize>() {
             app.state.pl_sort = Some(n);
         }
+    }
+    if std::env::var_os("QUARK_PANEL").is_some() {
+        app.state.panel = true;
+    }
+    // Snapshot aid: the AI strip on its own, or beside a list on the left.
+    if let Ok(v) = std::env::var("QUARK_AI") {
+        app.state.ai_open = true;
+        if std::env::var_os("QUARK_TRACE").is_some() {
+            eprintln!("quark: QUARK_AI={v:?} rows={}", app.state.ai_rows.len());
+        }
+        if v.trim() == "left" {
+            app.state.panel = true;
+            if let Some(i) = nitrate_ui::row_index("panel_side") {
+                app.state.opts[i] = 1;
+            }
+        }
+    }
+    // Snapshot aid: the module context menu standing open.
+    if std::env::var_os("QUARK_AI_MENU").is_some() {
+        app.state.ai_open = true;
+        app.state.ai_ctx = Some(0);
+        app.state.ctx_pos = (300.0, 120.0);
     }
     if std::env::var_os("QUARK_FAV").is_some() {
         app.state.tab = Tab::Fav;
@@ -663,10 +790,9 @@ fn apply_prefs(state: &mut State, dir: &Path) {
                     state.view = ViewMode::Grid;
                 }
             }
-            // 无痕浏览 never survives a restart: the old builds wrote this key,
-            // and reading it back is what made a removal look like it did not
-            // stick, so the flag is deliberately ignored here.
-            "incognito" => {}
+            // 无痕浏览 is a sticky switch: it is saved on every toggle and read
+            // back here, so the next launch starts in the same mode.
+            "incognito" => state.incognito = n > 0,
             "sort_asc" => state.sort_asc = n > 0,
             "sort" => {
                 state.sort = [SortKey::Added, SortKey::Name, SortKey::Size, SortKey::Time]
@@ -959,6 +1085,24 @@ fn install_border(hwnd: isize) {
     }
 }
 
+/// Usable screen area of the primary display, known before any window exists.
+fn primary_work_area() -> (i32, i32, u32, u32) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    };
+    // SAFETY: plain monitor query with a fixed point.
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let r = info.rcWork;
+            return (r.left, r.top, (r.right - r.left) as u32, (r.bottom - r.top) as u32);
+        }
+    }
+    (0, 0, 1280, 720)
+}
+
 /// Usable screen area of the monitor the window sits on.
 fn work_area(w: &Window) -> (i32, i32, u32, u32) {
     use windows::Win32::Foundation::HWND;
@@ -986,8 +1130,16 @@ impl App {
         let w = self.window.as_ref()?;
         let s = w.scale_factor() as f32;
         let panel = if self.state.panel { PANEL_W * s } else { 0.0 };
-        let total = (self.video_w + panel).round().max(240.0 * s) as u32;
-        Some(Layout::sided(total, w.inner_size().height, s, self.state.panel, self.panel_left()))
+        let ai = if self.state.ai_open { PANEL_W * s } else { 0.0 };
+        let total = (self.video_w + panel + ai).round().max(240.0 * s) as u32;
+        Some(Layout::sided_ai(
+            total,
+            w.inner_size().height,
+            s,
+            self.state.panel,
+            self.panel_left(),
+            self.state.ai_open,
+        ))
     }
 
     fn command(&self, args: &[&str]) {
@@ -1031,6 +1183,9 @@ impl App {
             ("view", self.state.view.index() as u8),
             ("sort", self.state.sort.index() as u8),
             ("sort_asc", u8::from(self.state.sort_asc)),
+            // 无痕浏览 remembers its state across restarts: a user who turns it
+            // on expects the next launch to still be watching without a trace.
+            ("incognito", u8::from(self.state.incognito)),
         ] {
             out.push_str(&format!("{k}\t{v}\n"));
         }
@@ -1052,7 +1207,10 @@ impl App {
             1 => "directsound",
             2 => "waveout",
             3 => "wasapi",
-            _ => "auto",
+            // Empty, not "auto": mpv takes ao as a list of driver names, so
+            // "auto" is looked up as a driver, not found, and the player goes
+            // silently deaf. An empty list is what "let mpv choose" means.
+            _ => "",
         };
         self.command(&["set", "ao", ao]);
         let render = if self.opt("render") == 0 { "bilinear" } else { "ewa_lanczos" };
@@ -1191,7 +1349,8 @@ impl App {
                     1 => "directsound",
                     2 => "waveout",
                     3 => "wasapi",
-                    _ => "auto",
+                    // See apply_saved_opts: "" is auto, "auto" is a dead driver.
+                    _ => "",
                 };
                 self.command(&["set", "ao", ao]);
                 self.toast("音频渲染器已保存，下一个视频生效");
@@ -1849,6 +2008,11 @@ impl App {
 
     fn toggle_panel(&mut self) {
         let Some(w) = self.window.clone() else { return };
+        // 列表在右时和 AI 栏抢同一条边：打开列表就把 AI 栏让出去，窗口宽度
+        // 因此不变，画面一寸也不动。
+        if !self.state.panel && !self.panel_left() && self.state.ai_open {
+            self.state.ai_open = false;
+        }
         self.state.panel = !self.state.panel;
         let s = w.scale_factor() as f32;
         let panel = PANEL_W * s;
@@ -1865,11 +2029,28 @@ impl App {
         // The list is added beside the picture: the window grows by exactly the
         // panel width on the right, so the picture area — and every button on
         // top of it — stays exactly where it is.
-        let (mx, _, mon_w, _) = work_area(&w);
+        let (mx, my, mon_w, mon_h) = work_area(&w);
+        let height = w.inner_size().height;
         let total = (self.video_w + now_panel).round().max(240.0 * s);
         if total > mon_w as f32 {
-            // Not enough screen: take the space out of the picture.
-            self.video_w = (inner_w as f32 - now_panel).max(120.0);
+            // Not enough screen: the window cannot grow sideways, so take the
+            // space out of the height instead — the picture keeps filling its
+            // area edge to edge instead of gaining a black band above and below.
+            let pic_w = (inner_w as f32 - now_panel).max(120.0);
+            self.video_w = pic_w;
+            if let Some(a) = self.video_aspect.filter(|a| (0.1..10.0).contains(a)) {
+                let want_h = ((pic_w as f64 / a as f64).round() as u32).max(120);
+                if (want_h as i64 - height as i64).abs() > 2 {
+                    let pos = w.outer_position().unwrap_or(PhysicalPosition::new(mx, my));
+                    let dy = (want_h as i64 - height as i64) as f64 / 2.0;
+                    let max_y = my + mon_h.saturating_sub(want_h) as i32;
+                    let y = ((pos.y as f64 - dy).round() as i32).clamp(my, max_y.max(my));
+                    self.refresh();
+                    self.apply_geometry(&w, pos.x, y, inner_w, want_h);
+                    self.activity();
+                    return;
+                }
+            }
             self.refresh();
             self.activity();
             return;
@@ -1877,7 +2058,6 @@ impl App {
         // One atomic move+resize: two separate calls make Windows do the frame
         // twice and the picture visibly jumps.
         let total = total as u32;
-        let height = w.inner_size().height;
         let pos = w.outer_position().unwrap_or(PhysicalPosition::new(mx, 0));
         let max_x = mx + mon_w.saturating_sub(total) as i32;
         // A list on the left eats the new width on the left, so the picture
@@ -1892,6 +2072,177 @@ impl App {
             0.0
         };
         let x = ((pos.x as f32 + shift).round() as i32).clamp(mx, max_x.max(mx));
+        self.refresh();
+        self.apply_geometry(&w, x, pos.y, total, height);
+        self.activity();
+    }
+
+    /* ------------------------------------------------------------ AI 栏 */
+
+    /// Reads the module list from outside the exe and shows it in the strip.
+    fn load_ai(&mut self) {
+        // The old sample pointed at a machine-local folder; it is gone now.
+        crate::ai_tools::retire_old_samples(&self.data_dir);
+        self.ai_tools = crate::ai_tools::load(&self.data_dir);
+        self.state.ai_rows = self
+            .ai_tools
+            .iter()
+            .map(|t| AiRow { name: t.name.clone(), desc: t.desc.clone() })
+            .collect();
+        self.state.ai_path = crate::ai_tools::file(&self.data_dir).to_string_lossy().into_owned();
+    }
+
+    /// The foot line of the strip: open the module list in the editor.
+    fn edit_ai(&mut self) {
+        let path = crate::ai_tools::file(&self.data_dir);
+        if !path.exists() {
+            self.load_ai();
+        }
+        // Notepad is on every Windows install; the file is plain text on
+        // purpose, so any editor will do.
+        let _ = std::process::Command::new("notepad.exe").arg(&path).spawn();
+        self.activity();
+    }
+
+    /// The + in the strip's header: pick a file outside and append it as a module.
+    fn add_ai(&mut self) {
+        let Some(src) = rfd::FileDialog::new()
+            .set_title("选择一个模块文件")
+            .add_filter("模块清单", &["txt", "md"])
+            .add_filter("程序", &["exe", "bat", "cmd", "ps1", "py"])
+            .add_filter("所有文件", &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        match crate::ai_tools::import(&self.data_dir, &src) {
+            Ok(n) => {
+                self.reload_ai();
+                self.toast(format!("导入了 {n} 个模块"));
+            }
+            Err(e) => {
+                self.toast(e);
+                self.activity();
+            }
+        }
+    }
+
+    /// One row of the module context menu: 0 edit the list, 1 drop the module.
+    fn ai_menu_action(&mut self, row: usize) {
+        let Some(i) = self.state.ai_ctx.take() else { return };
+        match row {
+            0 => self.edit_ai(),
+            1 => {
+                let Some(tool) = self.ai_tools.get(i).cloned() else { return };
+                match crate::ai_tools::remove(&self.data_dir, &tool.name) {
+                    Ok(()) => {
+                        self.reload_ai();
+                        self.toast(format!("已删除「{}」", tool.name));
+                    }
+                    Err(e) => self.toast(e),
+                }
+            }
+            _ => {}
+        }
+        self.activity();
+    }
+
+    /// The ↻ in the strip's header: pick up edits made in the text file.
+    fn reload_ai(&mut self) {
+        self.ai_tools = crate::ai_tools::reload(&self.data_dir);
+        self.state.ai_rows = self
+            .ai_tools
+            .iter()
+            .map(|t| AiRow { name: t.name.clone(), desc: t.desc.clone() })
+            .collect();
+        let n = self.ai_tools.len();
+        self.toast(format!("重新读取了 {n} 个模块"));
+        self.activity();
+    }
+
+    /// Opens / closes the AI strip.
+    ///
+    /// The strip always lives on the right. With the list on the right the two
+    /// would overlap, so opening one closes the other — same width, so the
+    /// window does not move. With the list on the left they stand on opposite
+    /// sides and both stay open.
+    fn toggle_ai(&mut self) {
+        if self.state.ai_open {
+            self.state.ai_open = false;
+        } else {
+            if !self.panel_left() && self.state.panel {
+                self.state.panel = false;
+            }
+            self.state.ai_open = true;
+        }
+        self.apply_strips();
+    }
+
+    /// Runs one module against the picture that is open right now.
+    ///
+    /// The player gets out of the way first: a file being written to cannot be
+    /// read by another program, so playback stops before the hand-off.
+    fn run_ai(&mut self, i: usize) {
+        let Some(tool) = self.ai_tools.get(i).cloned() else { return };
+        let Some(item) = self.current_item_path() else {
+            self.toast("先打开一个视频");
+            self.activity();
+            return;
+        };
+        self.command(&["stop"]);
+        self.state.paused = true;
+        self.state.position = 0.0;
+        let path = PathBuf::from(&item);
+        match crate::ai_tools::run(&tool, &path) {
+            Ok(()) => {
+                self.state.ai_last = Some(tool.name.clone());
+                self.toast(format!("已交给「{}」处理", tool.name));
+            }
+            Err(e) => self.toast(e),
+        }
+        self.activity();
+    }
+
+    /// The file on screen, as the AI modules need it: the playing entry, else
+    /// whatever 此电脑 would start with.
+    fn current_item_path(&self) -> Option<String> {
+        if let Some(c) = self.state.current
+            && let Some(it) = self.state.items.get(c)
+        {
+            return Some(it.path.clone());
+        }
+        self.state.items.first().map(|it| it.path.clone())
+    }
+
+    /// Resizes the window so the picture keeps its width and the strips sit
+    /// beside it: the list and the AI strip are extra screen, not a slice of
+    /// the picture.
+    fn apply_strips(&mut self) {
+        let Some(w) = self.window.clone() else { return };
+        let s = w.scale_factor() as f32;
+        let panel = if self.state.panel { PANEL_W * s } else { 0.0 };
+        let ai = if self.state.ai_open { PANEL_W * s } else { 0.0 };
+        let inner_w = w.inner_size().width;
+        let height = w.inner_size().height;
+        if self.state.fullscreen || self.is_max {
+            self.video_w = (inner_w as f32 - panel - ai).max(120.0);
+            self.refresh();
+            self.activity();
+            return;
+        }
+        let (mx, _, mon_w, _) = work_area(&w);
+        let mut total = (self.video_w + panel + ai).round().max(240.0 * s);
+        if total > mon_w as f32 {
+            // Two strips will not fit beside the picture: the picture gives
+            // way, the strips still open.
+            let squeezed = (mon_w as f32 - panel - ai).max(120.0);
+            self.video_w = squeezed;
+            total = (squeezed + panel + ai).round().min(mon_w as f32);
+        }
+        let total = total as u32;
+        let pos = w.outer_position().unwrap_or(PhysicalPosition::new(mx, 0));
+        let max_x = mx + mon_w.saturating_sub(total) as i32;
+        let x = pos.x.clamp(mx, max_x.max(mx));
         self.refresh();
         self.apply_geometry(&w, x, pos.y, total, height);
         self.activity();
@@ -1935,44 +2286,80 @@ impl App {
         if self.state.fullscreen || self.is_max {
             return;
         }
-        // 初始播放器高度 = 上次关闭时高度: the window size is the user's, so
-        // nothing resizes it behind their back — not even a new aspect ratio.
-        if self.opt("init_height") == 1 {
+        // 窗口自由拉伸: the user asked to keep their own size, black bands and all.
+        if self.opt("stretch") == 0 {
             return;
         }
         let Some(a) = self.video_aspect.filter(|a| (0.1..10.0).contains(a)) else { return };
         let s = w.scale_factor() as f64;
         let size = w.inner_size();
-        let h = size.height as f64;
-        if h < 1.0 {
+        if size.height < 1 {
             return;
         }
+        let (mx, my, mon_w, mon_h) = work_area(&w);
         let panel = if self.state.panel { PANEL_W as f64 * s } else { 0.0 };
+        let ai = if self.state.ai_open { PANEL_W as f64 * s } else { 0.0 };
+        // Both strips ride beside the picture; neither takes a slice of it.
+        let strips = panel + ai;
+        // 初始播放器高度 = 上次关闭时高度 keeps the height the user closed with,
+        // but the width still has to follow the picture: a window wider or taller
+        // than the video leaves a black frame around it, and this player opens
+        // frameless — for every file, every launch, however many windows.
+        let mut h = (size.height as f64).min(mon_h as f64);
         // Round up: a hair narrow and mpv letterboxes the other way round,
         // which shows up as a thin black band at the top.
-        let need = (h * a).ceil();
-        let cur = self.video_w as f64;
-        let first = !self.fitted_once;
-        if !first && need <= cur + 1.0 {
-            return;
-        }
+        let mut need = (h * a).ceil();
+        let total = if strips > 0.0 {
+            // 侧栏展开: the height is the height — it never changes while the
+            // list is out. A wide film widens the window (it needs the room);
+            // a portrait one does not shrink it, it just plays centred in the
+            // picture area. Past the screen edge the picture letterboxes, which
+            // is what "centred" means here.
+            let want = (need + strips).max(size.width as f64).min(mon_w as f64);
+            want.round().max(240.0 * s) as u32
+        } else {
+            // Not enough screen for a list-less window: take the space out of
+            // the height instead of squeezing a black frame around the picture.
+            if need > mon_w as f64 {
+                let room = (mon_w as f64).max(240.0 * s);
+                h = (room / a).floor().min(mon_h as f64).max(160.0 * s);
+                need = (h * a).ceil();
+            }
+            (need + strips).round().max(240.0 * s) as u32
+        };
+        self.video_w = (total as f64 - strips).max(1.0) as f32;
+        // Compare against the window, not the picture: a strip opening beside
+        // the picture leaves the picture width alone but the window must grow.
+        let same_w = (total as i64 - size.width as i64).abs() <= 1;
+        let same_h = (h - size.height as f64).abs() < 1.0;
         self.fitted_once = true;
-
-        let (mx, _, mon_w, _) = work_area(&w);
-        let total = (need + panel).min(mon_w as f64).max(240.0 * s).round();
-        let cur_total = size.width as f64;
-        self.video_w = (total - panel).max(1.0) as f32;
-        if (total - cur_total).abs() < 1.0 {
+        self.reveal_window();
+        if same_w && same_h {
             self.refresh();
             return;
         }
-        let pos = w.outer_position().unwrap_or(PhysicalPosition::new(mx, 0));
+        let pos = w.outer_position().unwrap_or(PhysicalPosition::new(mx, my));
         // Keep the centre still (and the window fully on screen).
-        let dx = (total - cur_total) / 2.0;
-        let max_x = mx + mon_w.saturating_sub(total as u32) as i32;
+        let dx = (total as f64 - size.width as f64) / 2.0;
+        let max_x = mx + mon_w.saturating_sub(total) as i32;
         let x = ((pos.x as f64 - dx).round() as i32).clamp(mx, max_x.max(mx));
+        let new_h = (h.round() as u32).max(80);
+        let dy = (new_h as f64 - size.height as f64) / 2.0;
+        let max_y = my + mon_h.saturating_sub(new_h) as i32;
+        let y = ((pos.y as f64 - dy).round() as i32).clamp(my, max_y.max(my));
         self.refresh();
-        self.apply_geometry(&w, x, pos.y, total as u32, size.height);
+        self.apply_geometry(&w, x, y, total, new_h);
+    }
+
+    /// Shows a window that was created hidden, once its frame matches the
+    /// picture. Also the fallback path: a launch with no file shows on a timer.
+    fn reveal_window(&mut self) {
+        if self.show_at.take().is_some()
+            && let Some(w) = &self.window
+        {
+            w.set_visible(true);
+            w.focus_window();
+        }
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -2177,8 +2564,14 @@ impl App {
         }
         if self.trace {
             eprintln!(
-                "paint inner={}x{} stage={}x{} panel={} win={}",
-                size.width, size.height, layout.stage.w, layout.stage.h, layout.panel.w, layout.width
+                "paint inner={}x{} stage={}x{} panel={} ai={} win={}",
+                size.width,
+                size.height,
+                layout.stage.w,
+                layout.stage.h,
+                layout.panel.w,
+                layout.ai.w,
+                layout.width
             );
         }
         // Would the pointer be over a control as things stand?
@@ -2234,6 +2627,21 @@ impl App {
             if self.hwdec.is_empty() { "no" } else { &self.hwdec },
             self.first_frame.map(|d| d.as_millis().to_string()).unwrap_or_else(|| "none".into()),
         );
+        if std::env::var_os("QUARK_AUDIO").is_some() {
+            let get = |k: &str| self.mpv.get_string(k).unwrap_or_else(|e| format!("({e})"));
+            println!(
+                "audio: aid={} codec={} aocodec={} ao={} device={} volume={:.0} mute={} ch={} samples={}",
+                self.mpv.get_i64("aid").unwrap_or(-1),
+                get("audio-codec-name"),
+                get("audio-codec"),
+                get("current-ao"),
+                get("audio-device"),
+                self.mpv.get_double("volume").unwrap_or(-1.0),
+                get("mute"),
+                get("audio-params/channel-count"),
+                get("audio-out-params/samplerate"),
+            );
+        }
         event_loop.exit();
     }
 
@@ -2347,6 +2755,16 @@ impl App {
             }
             Target::OptAction(idx) => self.opt_action(idx),
             Target::List => self.toggle_panel(),
+            Target::Ai => self.toggle_ai(),
+            Target::AiTool(i) => self.run_ai(i),
+            Target::AiReload => self.reload_ai(),
+            Target::AiEdit => self.edit_ai(),
+            Target::AiAdd => self.add_ai(),
+            Target::AiMenuRow(i) => self.ai_menu_action(i),
+            Target::AiMenuClose => {
+                self.state.ai_ctx = None;
+                self.activity();
+            }
             Target::Fullscreen => self.toggle_fullscreen(),
             Target::Shot => self.screenshot(),
             Target::WinPin => self.toggle_pin(),
@@ -2619,6 +3037,24 @@ impl ApplicationHandler<UserEvent> for App {
             .with_taskbar_icon(icon);
         if self.smoke_until.is_some() {
             attrs = attrs.with_position(PhysicalPosition::new(-20000, -20000)).with_skip_taskbar(true).with_active(false);
+        } else if let Some(m) = event_loop.primary_monitor() {
+            // 每次打开都从屏幕中间出来：系统给的默认位置每次都不一样，
+            // 窗口就会在屏幕上到处跑。工作区除以二，任务栏不参与居中。
+            let sf = m.scale_factor() as f32;
+            let (mx, my, mw, mh) = primary_work_area();
+            let win_w = (start_w * sf).round() as i32;
+            let win_h = (start_h * sf).round() as i32;
+            let x = mx + ((mw as i32 - win_w) / 2).max(0);
+            let y = my + ((mh as i32 - win_h) / 2).max(0);
+            attrs = attrs.with_position(PhysicalPosition::new(x, y));
+        }
+        // The frame is fitted to the picture a moment after the window exists,
+        // so the window is created hidden and shown only once that has happened:
+        // otherwise it flashes up at the stock size and then snaps to the video.
+        // A snapshot needs a visible, painting window, so it skips this.
+        let hide_until_fitted = self.smoke_until.is_none() && self.options.snapshot.is_none();
+        if hide_until_fitted {
+            attrs = attrs.with_visible(false);
         }
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -2639,19 +3075,28 @@ impl ApplicationHandler<UserEvent> for App {
         install_border(hwnd);
         black_background(hwnd);
         round_corners(hwnd);
+        if hide_until_fitted {
+            // Long enough for the first frame and the fit; a launch with no
+            // file never fits, so it shows after this anyway.
+            self.show_at = Some(Instant::now() + Duration::from_millis(900));
+        }
         // The list starts closed every launch — also when a video was opened
         // from Explorer. The header's view button brings it back. (The snapshot
         // hooks QUARK_HIST / QUARK_FAV open it deliberately.)
-        let snapshot_tab = std::env::var_os("QUARK_HIST").is_some() || std::env::var_os("QUARK_FAV").is_some();
+        let snapshot_tab = std::env::var_os("QUARK_HIST").is_some()
+            || std::env::var_os("QUARK_FAV").is_some()
+            || std::env::var_os("QUARK_PANEL").is_some()
+            || std::env::var_os("QUARK_AI").is_some();
         if !snapshot_tab {
             self.state.panel = false;
             self.state.tab = Tab::Local;
         }
         let size = window.inner_size();
         {
-            let s = window.scale_factor() as f32;
-            let panel = if self.state.panel { PANEL_W * s } else { 0.0 };
-            self.video_w = (size.width as f32 - panel).max(1.0);
+            // The window is created at the picture's own size, so that is the
+            // picture width. Strips opened by a snapshot hook are added beside
+            // it afterwards, exactly as a real click would add them.
+            self.video_w = (size.width as f32).max(1.0);
         }
         match Presenter::start(hwnd, (size.width, size.height), self.mpv.clone()) {
             Ok((presenter, started)) => {
@@ -2667,8 +3112,8 @@ impl ApplicationHandler<UserEvent> for App {
         if self.smoke_until.is_none() {
             let proxy = self.proxy.clone();
             let policy = update::Policy {
-                enabled: std::env::var_os("NITRATE_NO_UPDATE").is_none(),
-                channel: std::env::var("NITRATE_UPDATE_CHANNEL").ok(),
+                enabled: std::env::var_os("SHANGGU_NO_UPDATE").is_none(),
+                channel: std::env::var("SHANGGU_UPDATE_CHANNEL").ok(),
                 force: false,
             };
             update::spawn_check(policy, move |r| {
@@ -2681,6 +3126,11 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::MpvWakeup => self.drain_mpv(event_loop),
+            UserEvent::OpenPath(path) => {
+                // 重复打开视频 = 替换当前视频: the other launch handed us a file.
+                self.play_path(&path);
+                self.activity();
+            }
             UserEvent::UpdateChecked(result) => match result {
                 Ok(update::Outcome::Found(c)) => self.update = Some(c),
                 Ok(_) => {}
@@ -2745,7 +3195,11 @@ impl ApplicationHandler<UserEvent> for App {
                 {
                     let s = w.scale_factor() as f32;
                     let panel = if self.state.panel && !self.state.fullscreen { PANEL_W * s } else { 0.0 };
-                    self.video_w = (size.width as f32 - panel).max(240.0 * s);
+                    // The AI strip lives inside the window as well; leaving it
+                    // out would count the strip as picture and the next fit
+                    // would keep a strip's worth of black frame.
+                    let ai = if self.state.ai_open && !self.state.fullscreen { PANEL_W * s } else { 0.0 };
+                    self.video_w = (size.width as f32 - panel - ai).max(160.0 * s);
                     // A size the user dragged out is remembered right away, not
                     // only on a clean close: this is what "上次关闭时高度" reads.
                     if !self.is_max && !self.state.fullscreen {
@@ -2828,10 +3282,20 @@ impl ApplicationHandler<UserEvent> for App {
                         self.state.sort_open = false;
                         self.refresh();
                     }
-                    // A right click on a menu entry row is not a new target.
-                    Some(Target::CtxRow(_)) => {}
+                    // A right click on a module of the AI strip: its own menu.
+                    Some(Target::AiTool(i)) => {
+                        self.state.ctx = None;
+                        if let Some((x, y)) = self.state.pointer {
+                            self.state.ctx_pos = (x, y);
+                        }
+                        self.state.ai_ctx = Some(i);
+                        self.refresh();
+                    }
+                    // A right click on a menu row is not a new target.
+                    Some(Target::CtxRow(_)) | Some(Target::AiMenuRow(_)) => {}
                     _ => {
-                        if self.state.ctx.take().is_some() {
+                        let had = self.state.ctx.take().is_some() | self.state.ai_ctx.take().is_some();
+                        if had {
                             self.activity();
                         }
                     }
@@ -2998,6 +3462,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Key::Character(c) => match (c.to_ascii_lowercase().as_str(), ctrl) {
                         ("o", true) => self.open_dialog(),
                         ("l", true) => self.toggle_panel(),
+                        ("i", true) => self.toggle_ai(),
                         ("u", true) if shift => {
                             if let Some(c) = self.update.clone() {
                                 let proxy = self.proxy.clone();
@@ -3039,6 +3504,14 @@ impl ApplicationHandler<UserEvent> for App {
             self.finish_smoke(event_loop);
             return;
         }
+        // Show the window once its frame matches the picture, never before.
+        if let Some(t) = self.show_at {
+            let ready = self.fitted_once && self.first_frame.is_some();
+            if ready || Instant::now() >= t {
+                self.reveal_window();
+                self.refresh();
+            }
+        }
         if let Some(t) = self.prefs_due
             && Instant::now() >= t
         {
@@ -3069,6 +3542,9 @@ impl ApplicationHandler<UserEvent> for App {
             consider(t);
         }
         if let Some(t) = self.prefs_due {
+            consider(t);
+        }
+        if let Some(t) = self.show_at {
             consider(t);
         }
         if self.state.controls_visible && self.state.has_file {

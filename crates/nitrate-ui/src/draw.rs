@@ -140,6 +140,9 @@ pub fn paint(view: &View, fonts: &Fonts, thumbs: &std::collections::HashMap<Stri
     {
         layers.push(l);
     }
+    if let Some(l) = ai_panel(view, fonts) {
+        layers.push(l);
+    }
     if let Some(l) = centre(view, fonts) {
         layers.push(l);
     }
@@ -174,10 +177,9 @@ fn top_strip(v: &View, fonts: &Fonts) -> Option<Layer> {
         let max = (l.shot.x - ox - 26.0 * s).max(40.0);
         let text = ellipsize(fonts, &v.title, px, Weight::Regular, max);
         let width = p.width();
-        // Mirrored strip: the window buttons are on the left, so the title
-        // moves to the right end.
-        let tw = fonts.measure(&text, px, Weight::Regular);
-        let x = if l.panel.x <= 0.5 { (l.stage.w - 22.0 * s - tw).max(22.0 * s) } else { 22.0 * s };
+        // The window buttons stay in the top right wherever the list is, so the
+        // title always hugs the left end of the picture.
+        let x = 22.0 * s;
         let y = 28.0 * s;
         for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
             fonts.draw(p.data_mut(), width, &text, x + dx * s, y + dy * s, px, Weight::Regular, [0, 0, 0], 0.55);
@@ -350,6 +352,20 @@ fn bottom_bar(v: &View, fonts: &Fonts) -> Option<Layer> {
             WHITE,
             alpha,
         );
+    }
+
+    // AI 按钮：紧挨着「字幕」左边。
+    let ai_btn = local(l.ai_btn);
+    if ai_btn.w > 0.0 {
+        if v.hover == Some(Target::Ai) || v.ai_open {
+            let a = if v.hover == Some(Target::Ai) { 0.14 } else { 0.08 };
+            fill(
+                &mut p,
+                PathBuilder::from_circle(ai_btn.center_x(), ai_btn.center_y(), 17.0 * s),
+                &solid(rgba(WHITE, a)),
+            );
+        }
+        ai_icon(&mut p, ai_btn.center_x(), ai_btn.center_y(), s, fonts, v.ai_open);
     }
 
     // Quality / sound capsule.
@@ -1052,6 +1068,195 @@ fn video_row(
     }
 }
 
+/// The AI strip: a header with the ↻ that re-reads the module list, one card
+/// per module, and the path of the list at the foot.
+fn ai_panel(v: &View, fonts: &Fonts) -> Option<Layer> {
+    let l = &v.layout;
+    if l.ai.w <= 0.0 {
+        return None;
+    }
+    let s = l.scale;
+    let mut p = new_pixmap(l.ai.w, l.ai.h)?;
+    let ox = l.ai.x;
+    let local = |r: Rect| Rect { x: r.x - ox, ..r };
+    let width = p.width();
+
+    fill(
+        &mut p,
+        rrect(0.0, 0.0, l.ai.w, l.ai.h, 0.0),
+        &solid(Color::from_rgba8(PANEL_BG.0, PANEL_BG.1, PANEL_BG.2, 255)),
+    );
+    // The hairline is on the inside edge: with the list open on the left the
+    // strip is at the far right, alone or beside the list.
+    fill(&mut p, rrect(0.0, 0.0, 1.0, l.ai.h, 0.0), &solid(rgba(WHITE, 0.07)));
+
+    // Header.
+    fonts.draw(p.data_mut(), width, "AI", 16.0 * s, 28.0 * s, 14.0 * s, Weight::Semibold, WHITE, 0.96);
+    let hot = matches!(v.hover, Some(Target::AiReload));
+    let r = local(l.ai_reload);
+    if hot {
+        fill(&mut p, rrect(r.x, r.y, r.w, r.h, 6.0 * s), &solid(rgba(WHITE, 0.10)));
+    }
+    let (cx, cy) = (r.center_x(), r.center_y());
+    let rr = 6.5 * s;
+    let mut pb = PathBuilder::new();
+    for i in 0..=24 {
+        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * (std::f32::consts::TAU * 0.82) / 24.0;
+        let (x, y) = (cx + rr * a.cos(), cy + rr * a.sin());
+        if i == 0 {
+            pb.move_to(x, y);
+        } else {
+            pb.line_to(x, y);
+        }
+    }
+    stroke(&mut p, pb.finish(), &solid(rgba(WHITE, 0.8)), 1.5 * s);
+    // Arrow head at the open end of the ring.
+    let tip = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * 0.82;
+    let (tx, ty) = (cx + rr * tip.cos(), cy + rr * tip.sin());
+    let mut hd = PathBuilder::new();
+    hd.move_to(tx - 3.2 * s, ty - 1.0 * s);
+    hd.line_to(tx + 0.6 * s, ty + 0.4 * s);
+    hd.line_to(tx - 0.8 * s, ty + 3.6 * s);
+    stroke(&mut p, hd.finish(), &solid(rgba(WHITE, 0.8)), 1.5 * s);
+
+    // The + left of the ↻ imports an outside module file.
+    let hot_add = matches!(v.hover, Some(Target::AiAdd));
+    let a = local(l.ai_add);
+    if hot_add {
+        fill(&mut p, rrect(a.x, a.y, a.w, a.h, 6.0 * s), &solid(rgba(WHITE, 0.10)));
+    }
+    let (ax, ay) = (a.center_x(), a.center_y());
+    let arm = 6.0 * s;
+    let plus = if hot_add { rgba(WHITE, 1.0) } else { rgba(WHITE, 0.8) };
+    let mut hb = PathBuilder::new();
+    hb.move_to(ax - arm, ay);
+    hb.line_to(ax + arm, ay);
+    stroke(&mut p, hb.finish(), &solid(plus), 1.6 * s);
+    let mut vb = PathBuilder::new();
+    vb.move_to(ax, ay - arm);
+    vb.line_to(ax, ay + arm);
+    stroke(&mut p, vb.finish(), &solid(plus), 1.6 * s);
+
+    fill(&mut p, rrect(6.0 * s, 44.0 * s, (l.ai.w - 12.0 * s).max(0.0), 1.0, 0.5), &solid(rgba(WHITE, 0.06)));
+
+    // Modules.
+    let area = local(l.ai_list);
+    if v.ai_rows.is_empty() {
+        let text = "还没有模块";
+        let px = 12.0 * s;
+        let tw = fonts.measure(text, px, Weight::Regular);
+        fonts.draw(
+            p.data_mut(),
+            width,
+            text,
+            (l.ai.w - tw) / 2.0,
+            area.y + 48.0 * s,
+            px,
+            Weight::Regular,
+            [0x7E, 0x7E, 0x8A],
+            1.0,
+        );
+        let hint = "在外部清单里加一条即可";
+        let hw = fonts.measure(hint, 11.0 * s, Weight::Regular);
+        fonts.draw(
+            p.data_mut(),
+            width,
+            hint,
+            (l.ai.w - hw) / 2.0,
+            area.y + 70.0 * s,
+            11.0 * s,
+            Weight::Regular,
+            [0x70, 0x70, 0x7C],
+            1.0,
+        );
+    }
+    let card_w = (l.ai.w - 16.0 * s).max(0.0);
+    for (i, row) in v.ai_rows.iter().enumerate() {
+        let y = area.y + i as f32 * l.ai_row_h;
+        if y >= area.y + area.h {
+            break;
+        }
+        let card = Rect { x: 8.0 * s, y: y + 3.0 * s, w: card_w, h: l.ai_row_h - 8.0 * s };
+        let hot = matches!(v.hover, Some(Target::AiTool(j)) if j == i);
+        fill(
+            &mut p,
+            rrect(card.x, card.y, card.w, card.h, 8.0 * s),
+            &solid(rgba(WHITE, if hot { 0.11 } else { 0.055 })),
+        );
+        if hot {
+            stroke(&mut p, rrect(card.x, card.y, card.w, card.h, 8.0 * s), &solid(accent(0.55)), 1.0 * s);
+        }
+        // A little spark marks every module; the one just run turns blue.
+        let ran = v.ai_last.as_deref() == Some(row.name.as_str());
+        let ink = if ran { [0x8C, 0xC0, 0xFF] } else { [0xA8, 0xA8, 0xB6] };
+        spark(&mut p, card.x + 14.0 * s, card.y + 17.0 * s, 5.0 * s, rgba(ink, 1.0));
+        let name = ellipsize(fonts, &row.name, 12.5 * s, Weight::Semibold, card.w - 34.0 * s);
+        fonts.draw(p.data_mut(), width, &name, card.x + 26.0 * s, card.y + 21.0 * s, 12.5 * s, Weight::Semibold, WHITE, 0.96);
+        let desc = if row.desc.is_empty() { row.name.clone() } else { row.desc.clone() };
+        let (l1, l2) = wrap_two(fonts, &desc, 11.0 * s, Weight::Regular, card.w - 26.0 * s);
+        for (k, line) in [l1, l2].iter().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            fonts.draw(
+                p.data_mut(),
+                width,
+                line,
+                card.x + 26.0 * s,
+                card.y + 40.0 * s + k as f32 * 14.0 * s,
+                11.0 * s,
+                Weight::Regular,
+                [0x8E, 0x8E, 0x9C],
+                1.0,
+            );
+        }
+    }
+
+    // Foot: where the list lives. Clicking it opens that file.
+    if !v.ai_path.is_empty() {
+        let px = 10.0 * s;
+        let hot = matches!(v.hover, Some(Target::AiEdit));
+        let text = ellipsize(fonts, &v.ai_path, px, Weight::Regular, l.ai.w - 20.0 * s);
+        fonts.draw(
+            p.data_mut(),
+            width,
+            &text,
+            10.0 * s,
+            l.ai.h - 12.0 * s,
+            px,
+            Weight::Regular,
+            if hot { [0xB0, 0xB0, 0xC0] } else { [0x66, 0x66, 0x74] },
+            1.0,
+        );
+    }
+    ai_menu_overlay(&mut p, v, fonts, l.ai.x);
+    Some(layer(p, l.ai.x, 0.0))
+}
+
+/// Draws the module context menu on top of the AI strip's pixmap.
+fn ai_menu_overlay(p: &mut Pixmap, v: &View, fonts: &Fonts, ox: f32) {
+    let Some((m, rows)) = &v.ai_ctx_menu else { return };
+    let s = v.layout.scale;
+    let r = Rect { x: m.x - ox, ..*m };
+    fill(p, rrect(r.x, r.y, r.w, r.h, 9.0 * s), &solid(Color::from_rgba8(0x1C, 0x1C, 0x22, 252)));
+    stroke(p, rrect(r.x, r.y, r.w, r.h, 9.0 * s), &solid(rgba(WHITE, 0.12)), 1.0 * s);
+    let width = p.width();
+    let px = 12.5 * s;
+    const LABELS: [&str; 2] = ["在清单里编辑", "删除这个模块"];
+    for (i, row) in rows.iter().enumerate() {
+        let lr = Rect { x: row.x - ox, y: row.y, ..*row };
+        let hovered = matches!(v.hover, Some(Target::AiMenuRow(k)) if k == i);
+        if hovered {
+            fill(p, rrect(lr.x, lr.y, lr.w, lr.h, 6.0 * s), &solid(rgba(WHITE, 0.09)));
+        }
+        if i == 1 {
+            fill(p, rrect(lr.x + 3.0 * s, lr.y - 2.0 * s, lr.w - 6.0 * s, 1.0, 0.5), &solid(rgba(WHITE, 0.09)));
+        }
+        let color = if i == 1 { [0xE8, 0x6A, 0x6A] } else { [0xE4, 0xE4, 0xEC] };
+        fonts.draw(p.data_mut(), width, LABELS[i], lr.x + 9.0 * s, lr.center_y() + 4.4 * s, px, Weight::Regular, color, 1.0);
+    }
+}
+
 fn playlist(v: &View, fonts: &Fonts, thumbs: &std::collections::HashMap<String, Thumb>) -> Option<Layer> {
     let l = &v.layout;
     if l.panel.w <= 0.0 {
@@ -1219,22 +1424,29 @@ fn playlist(v: &View, fonts: &Fonts, thumbs: &std::collections::HashMap<String, 
                 ViewFavRow::Entry { list: li, item: j, row: entry } => {
                     let hov = matches!(v.hover, Some(Target::FavEntry(x, y)) if x == *li && y == *j);
                     let dragging = v.pl_drag == Some((*li, *j));
+                    // Drawn on the entry's own canvas and pasted back: when the
+                    // row is half scrolled out, the clip falls on the picture
+                    // and the name with it, instead of leaving a name floating
+                    // over the row above.
+                    let at = rr;
+                    let Some(mut rowp) = new_pixmap(at.w, at.h) else { continue };
+                    let rr = Rect { x: 0.0, y: 0.0, w: at.w, h: at.h };
                     match v.view {
                         ViewMode::Text => {
                             // One plain line, no thumbnail, flush with the edge.
                             if entry.active {
-                                fill(&mut list, rrect(rr.x, rr.y + 1.0 * s, rr.w, rr.h - 2.0 * s, 6.0 * s), &solid(rgba(WHITE, 0.08)));
-                                fill(&mut list, rrect(rr.x + 2.0 * s, rr.center_y() - 6.0 * s, 2.5 * s, 12.0 * s, 1.2), &solid(accent(1.0)));
+                                fill(&mut rowp, rrect(rr.x, rr.y + 1.0 * s, rr.w, rr.h - 2.0 * s, 6.0 * s), &solid(rgba(WHITE, 0.08)));
+                                fill(&mut rowp, rrect(rr.x + 2.0 * s, rr.center_y() - 6.0 * s, 2.5 * s, 12.0 * s, 1.2), &solid(accent(1.0)));
                             } else if hov || dragging {
-                                fill(&mut list, rrect(rr.x, rr.y + 1.0 * s, rr.w, rr.h - 2.0 * s, 6.0 * s), &solid(rgba(WHITE, 0.05)));
+                                fill(&mut rowp, rrect(rr.x, rr.y + 1.0 * s, rr.w, rr.h - 2.0 * s, 6.0 * s), &solid(rgba(WHITE, 0.05)));
                             }
                             let px = 12.0 * s;
-                            let lw2 = list.width();
+                            let lw2 = rowp.width();
                             let mut text_w = rr.w - 26.0 * s;
                             if !entry.badge.is_empty() {
                                 let bw = fonts.measure(&entry.badge, 10.5 * s, Weight::Regular);
                                 fonts.draw(
-                                    list.data_mut(),
+                                    rowp.data_mut(),
                                     lw2,
                                     &entry.badge,
                                     rr.x + rr.w - 10.0 * s - bw,
@@ -1248,7 +1460,7 @@ fn playlist(v: &View, fonts: &Fonts, thumbs: &std::collections::HashMap<String, 
                             }
                             let text = ellipsize(fonts, &entry.name, px, Weight::Regular, text_w.max(20.0));
                             fonts.draw(
-                                list.data_mut(),
+                                rowp.data_mut(),
                                 lw2,
                                 &text,
                                 rr.x + 12.0 * s,
@@ -1261,22 +1473,22 @@ fn playlist(v: &View, fonts: &Fonts, thumbs: &std::collections::HashMap<String, 
                         }
                         ViewMode::Preview => {
                             // Exactly the 此电脑 row: big thumbnail, two-line name, status.
-                            video_row(&mut list, l, rr, entry, hov || dragging, false, thumbs, fonts, s);
+                            video_row(&mut rowp, l, rr, entry, hov || dragging, false, thumbs, fonts, s);
                         }
                         ViewMode::Grid => {
                             // A two-column card: picture on top, one-line name.
                             let hot = hov || dragging;
                             if hot || entry.active {
-                                fill(&mut list, rrect(rr.x + 1.0 * s, rr.y + 1.0 * s, rr.w - 2.0 * s, rr.h - 2.0 * s, 7.0 * s), &solid(rgba(WHITE, 0.07)));
+                                fill(&mut rowp, rrect(rr.x + 1.0 * s, rr.y + 1.0 * s, rr.w - 2.0 * s, rr.h - 2.0 * s, 7.0 * s), &solid(rgba(WHITE, 0.07)));
                             }
                             let th = rr.w * 9.0 / 16.0;
-                            fill(&mut list, rrect(rr.x + 2.0 * s, rr.y + 2.0 * s, rr.w - 4.0 * s, th, 6.0 * s), &solid(Color::from_rgba8(0x1B, 0x1B, 0x21, 255)));
+                            fill(&mut rowp, rrect(rr.x + 2.0 * s, rr.y + 2.0 * s, rr.w - 4.0 * s, th, 6.0 * s), &solid(Color::from_rgba8(0x1B, 0x1B, 0x21, 255)));
                             let mut drew = false;
                             if let Some(t) = thumbs.get(&entry.path)
                                 && let Some(tp) = fit_thumb(t, rr.w - 4.0 * s, th, 6.0 * s)
                             {
                                 let (dw, dh) = (tp.width() as f32, tp.height() as f32);
-                                list.draw_pixmap(
+                                rowp.draw_pixmap(
                                     (rr.x + 2.0 * s + (rr.w - 4.0 * s - dw) / 2.0).round() as i32,
                                     (rr.y + 2.0 * s + (th - dh) / 2.0).round() as i32,
                                     tp.as_ref(),
@@ -1287,16 +1499,16 @@ fn playlist(v: &View, fonts: &Fonts, thumbs: &std::collections::HashMap<String, 
                                 drew = true;
                             }
                             if !drew {
-                                play_glyph(&mut list, rr.center_x(), rr.y + 2.0 * s + th / 2.0, s);
+                                play_glyph(&mut rowp, rr.center_x(), rr.y + 2.0 * s + th / 2.0, s);
                             }
                             if entry.active {
-                                stroke(&mut list, rrect(rr.x + 2.0 * s, rr.y + 2.0 * s, rr.w - 4.0 * s, th, 6.0 * s), &solid(accent(0.85)), 1.5 * s);
+                                stroke(&mut rowp, rrect(rr.x + 2.0 * s, rr.y + 2.0 * s, rr.w - 4.0 * s, th, 6.0 * s), &solid(accent(0.85)), 1.5 * s);
                             }
                             let px = 11.0 * s;
-                            let lw2 = list.width();
+                            let lw2 = rowp.width();
                             let text = ellipsize(fonts, &entry.name, px, Weight::Regular, (rr.w - 8.0 * s).max(20.0));
                             fonts.draw(
-                                list.data_mut(),
+                                rowp.data_mut(),
                                 lw2,
                                 &text,
                                 rr.x + 4.0 * s,
@@ -1308,6 +1520,14 @@ fn playlist(v: &View, fonts: &Fonts, thumbs: &std::collections::HashMap<String, 
                             );
                         }
                     }
+                    list.draw_pixmap(
+                        at.x.round() as i32,
+                        at.y.round() as i32,
+                        rowp.as_ref(),
+                        &PixmapPaint::default(),
+                        Transform::identity(),
+                        None,
+                    );
                 }
             }
         }
@@ -2146,6 +2366,60 @@ fn loop_icon(p: &mut Pixmap, cx: f32, cy: f32, s: f32, on: bool, one: bool) {
     if one {
         fill(p, rrect(cx - 0.8 * s, cy - 3.2 * s, 1.6 * s, 6.4 * s, 0.8 * s), &solid(rgba([0x6A, 0xA9, 0xFF], 1.0)));
     }
+}
+
+/// 四角星光。
+fn spark(p: &mut Pixmap, cx: f32, cy: f32, r: f32, color: Color) {
+    let k = r * 0.16;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx, cy - r);
+    pb.quad_to(cx + k, cy - k, cx + r, cy);
+    pb.quad_to(cx + k, cy + k, cx, cy + r);
+    pb.quad_to(cx - k, cy + k, cx - r, cy);
+    pb.quad_to(cx - k, cy - k, cx, cy - r);
+    pb.close();
+    fill(p, pb.finish(), &solid(color));
+}
+
+/// AI 按钮：右上角开口的圆角方框，里头写 AI，缺口外一颗四角星光。
+fn ai_icon(p: &mut Pixmap, cx: f32, cy: f32, s: f32, fonts: &Fonts, on: bool) {
+    let blue = if on { [0x7C, 0xB8, 0xFF] } else { [0x9C, 0xBE, 0xE8] };
+    let (w, h) = (21.0 * s, 17.5 * s);
+    let x0 = cx - w / 2.0;
+    let y0 = cy - h / 2.0 + 0.5 * s;
+    let r = 4.6 * s;
+    let gap = 5.2 * s;
+    let mut pb = PathBuilder::new();
+    // 上边走到缺口处停住，右边从缺口下方起步：右上角留一个开口。
+    pb.move_to(x0 + r, y0);
+    pb.line_to(x0 + w - gap, y0);
+    pb.move_to(x0 + w, y0 + gap);
+    pb.line_to(x0 + w, y0 + h - r);
+    pb.quad_to(x0 + w, y0 + h, x0 + w - r, y0 + h);
+    pb.line_to(x0 + r, y0 + h);
+    pb.quad_to(x0, y0 + h, x0, y0 + h - r);
+    pb.line_to(x0, y0 + r);
+    pb.quad_to(x0, y0, x0 + r, y0);
+    stroke(p, pb.finish(), &solid(rgba(blue, 1.0)), 1.7 * s);
+
+    // 缺口上的星光。
+    spark(p, x0 + w - 0.6 * s, y0 + 0.2 * s, 4.2 * s, rgba(blue, 1.0));
+
+    // 框里的 AI。
+    let size = 10.0 * s;
+    let tw = fonts.measure("AI", size, Weight::Semibold);
+    let width = p.width();
+    fonts.draw(
+        p.data_mut(),
+        width,
+        "AI",
+        cx - tw / 2.0,
+        y0 + h / 2.0 + 3.6 * s,
+        size,
+        Weight::Semibold,
+        blue,
+        1.0,
+    );
 }
 
 fn star(p: &mut Pixmap, cx: f32, cy: f32, s: f32, color: Color) {

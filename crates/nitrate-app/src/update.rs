@@ -1,6 +1,6 @@
 //! In-app updates. The check runs once after the first frame on a worker,
 //! at most once a day; installing downloads the setup, verifies it against
-//! the release's SHA256SUMS.txt and starts it, then Shanggu Player closes so the setup
+//! the release's SHA256SUMS.txt and starts it, then Nitrate closes so the setup
 //! can replace it. Nothing here runs on the UI thread.
 
 use nitrate_update::{Candidate, Channel, Version};
@@ -11,18 +11,18 @@ use std::time::SystemTime;
 /// Per-user data folder (not the roaming settings folder).
 fn data_dir() -> Option<PathBuf> {
     #[cfg(windows)]
-    let d = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("nitrate"));
+    let d = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("ShangguPlayer"));
     #[cfg(target_os = "macos")]
-    let d = std::env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Application Support/nitrate"));
+    let d = std::env::var_os("HOME").map(|p| PathBuf::from(p).join("Library/Application Support/ShangguPlayer"));
     #[cfg(not(any(windows, target_os = "macos")))]
     let d = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")))
-        .map(|p| p.join("nitrate"));
+        .map(|p| p.join("ShangguPlayer"));
     d
 }
 
-/// Whether this copy was installed by the Shanggu Player setup (and so can update
+/// Whether this copy was installed by the Nitrate setup (and so can update
 /// itself). Portable copies and development builds only report updates.
 pub fn installed() -> bool {
     #[cfg(windows)]
@@ -30,15 +30,15 @@ pub fn installed() -> bool {
         let (Ok(exe), Some(local)) = (std::env::current_exe(), std::env::var_os("LOCALAPPDATA")) else {
             return false;
         };
-        let dir = PathBuf::from(local).join("Programs").join("nitrate");
+        let dir = PathBuf::from(local).join("Programs").join("ShangguPlayer");
         exe.parent().is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy()))
     }
     #[cfg(not(windows))]
     false
 }
 
-/// Update policy. Until Shanggu Player has a settings file: `NITRATE_NO_UPDATE`
-/// turns checks off and `NITRATE_UPDATE_CHANNEL=stable|beta` picks the channel
+/// Update policy. Until Nitrate has a settings file: `SHANGGU_NO_UPDATE`
+/// turns checks off and `SHANGGU_UPDATE_CHANNEL=stable|beta` picks the channel
 /// (default: beta for prerelease builds, stable otherwise).
 pub struct Policy {
     pub enabled: bool,
@@ -60,8 +60,8 @@ pub enum Outcome {
 fn check(policy: &Policy) -> Result<Outcome, String> {
     let off = if cfg!(debug_assertions) {
         Some("This is a development build; updates are off. Installed release builds check daily.")
-    } else if !policy.enabled || std::env::var_os("NITRATE_NO_UPDATE").is_some() {
-        Some("Updates are off (NITRATE_NO_UPDATE is set).")
+    } else if !policy.enabled || std::env::var_os("SHANGGU_NO_UPDATE").is_some() {
+        Some("Updates are off (SHANGGU_NO_UPDATE is set).")
     } else {
         None
     };
@@ -87,7 +87,7 @@ fn check(policy: &Policy) -> Result<Outcome, String> {
 /// Starts the check on a named worker; `done` receives the result. A
 /// panic is reported as an error, never taken down with the app.
 pub fn spawn_check(policy: Policy, done: impl FnOnce(Result<Outcome, String>) + Send + 'static) {
-    let _ = std::thread::Builder::new().name("nitrate-update-check".into()).spawn(move || {
+    let _ = std::thread::Builder::new().name("shanggu-update-check".into()).spawn(move || {
         let r =
             catch_unwind(AssertUnwindSafe(|| check(&policy))).unwrap_or_else(|_| Err("update check crashed".into()));
         done(r);
@@ -95,12 +95,12 @@ pub fn spawn_check(policy: Policy, done: impl FnOnce(Result<Outcome, String>) + 
 }
 
 /// Downloads, verifies and starts the setup. Called on a worker. On `Ok`
-/// the caller closes Shanggu Player; the setup waits for it, installs and restarts it.
+/// the caller closes Nitrate; the setup waits for it, installs and restarts it.
 fn install(c: &Candidate) -> Result<(), String> {
     #[cfg(not(windows))]
     {
         let _ = c;
-        Err(format!("Download Shanggu Player {} from {}", c.version, nitrate_update::RELEASE_PAGE))
+        Err(format!("Download Nitrate {} from {}", c.version, nitrate_update::RELEASE_PAGE))
     }
     #[cfg(windows)]
     {
@@ -114,7 +114,7 @@ fn install(c: &Candidate) -> Result<(), String> {
         let setup = nitrate_update::download_verified(c).map_err(|e| e.to_string())?;
         // A fresh folder per attempt: never runs a file someone else placed.
         let nonce = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let dir = std::env::temp_dir().join(format!("nitrate-update-{}-{nonce}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("shanggu-update-{}-{nonce}", std::process::id()));
         std::fs::create_dir(&dir).map_err(|e| format!("could not create the download folder: {e}"))?;
         let path = dir.join(nitrate_update::setup_name(&c.version));
         std::fs::write(&path, &setup).map_err(|e| format!("could not save the setup: {e}"))?;
@@ -136,7 +136,7 @@ fn install(c: &Candidate) -> Result<(), String> {
 }
 
 pub fn spawn_install(c: Candidate, done: impl FnOnce(Result<(), String>) + Send + 'static) {
-    let _ = std::thread::Builder::new().name("nitrate-update-install".into()).spawn(move || {
+    let _ = std::thread::Builder::new().name("shanggu-update-install".into()).spawn(move || {
         let r = catch_unwind(AssertUnwindSafe(|| install(&c))).unwrap_or_else(|_| Err("update crashed".into()));
         done(r);
     });

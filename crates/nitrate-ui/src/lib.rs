@@ -1,4 +1,4 @@
-//! Quark-style player controls on top of the Shanggu Player engine: layout, hit
+//! Quark-style player controls on top of the Nitrate engine: layout, hit
 //! testing and drawing. Plain CPU code, no windowing and no GPU calls, so it
 //! is testable anywhere. The app turns player state into a [`View`]; when the
 //! view changes it calls [`paint`], which returns small premultiplied RGBA
@@ -404,6 +404,14 @@ pub static ROWS: &[Row] = &[
         key: "protect",
         kind: Kind::Toggle,
     },
+    Row {
+        tab: SettingsTab::Advanced,
+        group: "重复打开视频",
+        label: "再次双击视频时",
+        desc: "替换：在同一个窗口里换片播放；新窗口：另开一个窗口同时播放两个视频",
+        key: "open_mode",
+        kind: Kind::Choice(&["新窗口打开", "替换当前视频"]),
+    },
     // 快捷键设置
     Row { tab: SettingsTab::Keys, group: "播放", label: "暂停 / 播放", desc: "", key: "k_space", kind: Kind::Info("Space") },
     Row { tab: SettingsTab::Keys, group: "", label: "快进", desc: "", key: "k_fwd", kind: Kind::Info("→  5s") },
@@ -548,6 +556,24 @@ pub struct State {
     /// Window size (logical, list closed) the last session was closed at.
     pub last_width: f32,
     pub last_height: f32,
+
+    /// The AI strip is open.
+    pub ai_open: bool,
+    /// Modules read from the editable list outside the exe.
+    pub ai_rows: Vec<AiRow>,
+    /// Where that list lives, shown at the foot of the AI strip.
+    pub ai_path: String,
+    /// The module started last, echoed in the strip for a moment.
+    pub ai_last: Option<String>,
+    /// The module whose context menu is open (index into [`State::ai_rows`]).
+    pub ai_ctx: Option<usize>,
+}
+
+/// One module of the AI strip: a name and the line under it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AiRow {
+    pub name: String,
+    pub desc: String,
 }
 
 impl Default for State {
@@ -609,6 +635,11 @@ impl Default for State {
             hdr_on: false,
             last_width: 1280.0,
             last_height: 720.0,
+            ai_open: false,
+            ai_rows: Vec::new(),
+            ai_path: String::new(),
+            ai_last: None,
+            ai_ctx: None,
         }
     }
 }
@@ -675,6 +706,21 @@ pub enum Target {
     /// 播放历史: the button at the bottom right that empties the list.
     HistoryClear,
     TitleBar,
+
+    /// 底栏的 AI 按钮：打开 / 关闭右侧的 AI 栏。
+    Ai,
+    /// AI 栏里的一个模块（索引与 [`State::ai_rows`] 对齐）。
+    AiTool(usize),
+    /// AI 栏右上角：重新读取 exe 外那份模块清单。
+    AiReload,
+    /// AI 栏最底下那行：打开清单文件本身去编辑。
+    AiEdit,
+    /// AI 栏头部 ↻ 左边那个 +：导入一个外部模块文件。
+    AiAdd,
+    /// AI 模块右键菜单的一行（0 编辑清单，1 删除这个模块）。
+    AiMenuRow(usize),
+    /// Click outside the module context menu: close it.
+    AiMenuClose,
 
     /// A row of the open popup list (`Menu::Speed` … `Menu::Subs`).
     MenuRow(usize),
@@ -809,6 +855,14 @@ pub struct Layout {
     pub card_gap: f32,
     /// The "+" that creates a playlist, bottom right of 我的播单.
     pub new_list: Rect,
+    /// The AI strip on the right edge: the block, its header reload button and
+    /// the module list inside it.
+    pub ai: Rect,
+    pub ai_btn: Rect,
+    pub ai_reload: Rect,
+    pub ai_add: Rect,
+    pub ai_list: Rect,
+    pub ai_row_h: f32,
 }
 
 impl Layout {
@@ -978,10 +1032,35 @@ impl Layout {
 
     /// As [`Layout::new`], with the playlist panel on the right or the left.
     pub fn sided(width: u32, height: u32, scale: f32, panel_open: bool, panel_left: bool) -> Self {
+        Self::sided_ai(width, height, scale, panel_open, panel_left, false)
+    }
+
+    /// The full form: playlist side, and whether the AI strip is open.
+    ///
+    /// The AI strip always lives on the right edge. With the list on the right
+    /// the two share that edge (one is closed before the other opens); with the
+    /// list on the left they stand on opposite sides and the picture sits
+    /// between them.
+    pub fn sided_ai(
+        width: u32,
+        height: u32,
+        scale: f32,
+        panel_open: bool,
+        panel_left: bool,
+        ai_open: bool,
+    ) -> Self {
         let s = scale.max(0.5);
         let (w, h) = (width as f32, height as f32);
-        let panel_w = if panel_open { (PANEL_W * s).min((w - 240.0 * s).max(0.0)) } else { 0.0 };
-        let sw = (w - panel_w).max(1.0);
+        // A strip is content, not decoration: squeezed below its normal width
+        // its cards and rows become unreadable columns. The AI strip therefore
+        // takes its full width first and the picture area gives way, with the
+        // list yielding next. Only when the window is smaller than the strip
+        // plus a small picture floor is the strip itself cut down.
+        let strip = PANEL_W * s;
+        let floor = 160.0 * s;
+        let ai_w = if ai_open { strip.min((w - floor).max(0.0)) } else { 0.0 };
+        let panel_w = if panel_open { strip.min((w - ai_w - floor).max(0.0)) } else { 0.0 };
+        let sw = (w - panel_w - ai_w).max(1.0);
         let m = 22.0 * s;
 
         let bar_h = (96.0 * s).min(h);
@@ -1007,10 +1086,25 @@ impl Layout {
 
         // Right group, laid out right to left. Buttons that no longer fit a
         // narrow (vertical-video) window are dropped instead of overlapping.
-        let icon = 36.0 * s;
-        let g = 4.0 * s;
+        // A portrait window drops 字幕 and 画质/音效 on purpose so that every
+        // other control still gets a place.
+        // Judged on the picture area, not the window: the bar and every button
+        // on it live inside `sw`, and a list (or the AI strip) standing beside
+        // the picture must not make a portrait film look landscape.
+        let portrait = h > sw;
+        let icon = if portrait { 30.0 * s } else { 36.0 * s };
+        let g = if portrait { 3.0 * s } else { 4.0 * s };
         let left_end = next.x + next.w;
-        let reserve = left_end + 200.0 * s;
+        // A portrait window keeps a first tier that always shows — AI, 音量,
+        // 播放列表, 全屏 — and lets 循环 / 设置 / 倍速 in only when the width
+        // allows it. A landscape window has the room, so everything shows.
+        let ai_btn_w = if portrait { 34.0 * s } else { 42.0 * s };
+        let reserve = if portrait {
+            // Never let an optional button sit on the AI button's seat.
+            left_end + 8.0 * s + ai_btn_w + g
+        } else {
+            left_end + 200.0 * s
+        };
         let mut x = sw - m;
         let mut right = |wd: f32, hgt: f32, required: bool| -> Rect {
             if !required && x - wd < reserve {
@@ -1023,15 +1117,35 @@ impl Layout {
         };
         let fullscreen = right(icon, icon, true);
         let list_btn = right(icon, icon, true);
-       let loop_btn = right(icon, icon, false);
+        let loop_btn = right(icon, icon, false);
         let settings = right(icon, icon, false);
-        let mute = right(34.0 * s, icon, false);
-        let pill = right(64.0 * s, 34.0 * s, false);
-        let quality = Rect { x: pill.x + 3.0 * s, y: pill.y + 2.0 * s, w: pill.w - 6.0 * s, h: pill.h / 2.0 - 2.0 * s };
-        let sound =
-            Rect { x: pill.x + 3.0 * s, y: pill.center_y(), w: pill.w - 6.0 * s, h: pill.h / 2.0 - 2.0 * s };
-        let speed = right(42.0 * s, icon, false);
-        let subtitle = right(42.0 * s, icon, false);
+        let mute = right(if portrait { 30.0 * s } else { 34.0 * s }, icon, portrait);
+        // 画质 / 音效 is the one block a portrait window gives up.
+        let pill = if portrait {
+            Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        } else {
+            right(64.0 * s, 34.0 * s, false)
+        };
+        let quality = if pill.w > 0.0 {
+            Rect { x: pill.x + 3.0 * s, y: pill.y + 2.0 * s, w: pill.w - 6.0 * s, h: pill.h / 2.0 - 2.0 * s }
+        } else {
+            Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        };
+        let sound = if pill.w > 0.0 {
+            Rect { x: pill.x + 3.0 * s, y: pill.center_y(), w: pill.w - 6.0 * s, h: pill.h / 2.0 - 2.0 * s }
+        } else {
+            Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        };
+        let speed = right(if portrait { 40.0 * s } else { 42.0 * s }, icon, false);
+        // 字幕 also steps aside in a portrait window.
+        let subtitle = if portrait {
+            Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        } else {
+            right(42.0 * s, icon, false)
+        };
+        // AI 按钮 sits just left of 字幕; in a portrait window it is part of
+        // the first tier and always has a place.
+        let ai_btn = right(ai_btn_w, icon, portrait);
         let vol_pop = Rect {
             x: if mute.w > 0.0 { (mute.center_x() - 22.0 * s).max(2.0 * s) } else { (sw - 60.0 * s).max(2.0 * s) },
             y: row2_y - icon / 2.0 - 10.0 * s - 120.0 * s,
@@ -1115,6 +1229,20 @@ impl Layout {
         // 播放历史: 清空历史 sits in the same corner, as a wide pill.
         let hist_clear = Rect { x: panel.x + panel_w - 12.0 * s - 84.0 * s, y: h - 12.0 * s - 30.0 * s, w: 84.0 * s, h: 30.0 * s };
 
+        // The AI strip, pinned to the right edge whatever side the list is on.
+        let ai = Rect { x: sw + panel_w, y: 0.0, w: ai_w, h };
+        let rb = 26.0 * s;
+        let ai_reload = Rect { x: ai.x + ai_w - 10.0 * s - rb, y: (ph - rb) / 2.0, w: rb, h: rb };
+        // The + that imports a module file sits just left of the ↻.
+        let ai_add = Rect { x: ai_reload.x - 4.0 * s - rb, y: ai_reload.y, w: rb, h: rb };
+        let ai_row_h = 84.0 * s;
+        let ai_list = Rect {
+            x: ai.x,
+            y: ph + 6.0 * s,
+            w: ai_w,
+            h: (h - ph - 6.0 * s - 34.0 * s).max(0.0),
+        };
+
         let mut l = Self {
             width,
             height,
@@ -1166,14 +1294,21 @@ impl Layout {
             card_h,
             card_gap,
             new_list,
+            ai,
+            ai_btn,
+            ai_reload,
+            ai_add,
+            ai_list,
+            ai_row_h,
         };
         if panel_left && panel_w > 0.0 {
-            // The list on the left: every frame element — the picture area, its
-            // bar, the window buttons, the panel header, the menus' anchors —
-            // is mirrored across the window, so the left layout reads as the
-            // exact mirror image of the right one. Only the list contents stay
-            // left to right where they are.
-            let w_all = width as f32;
+            // The list sits on the left: the picture area — and every control
+            // riding on it — slides right by exactly the panel width and keeps
+            // its own arrangement. Window buttons stay in the top right, play
+            // stays at the bottom left, the timeline still reads left to right:
+            // only what lives inside the panel is mirrored, because the panel
+            // itself is the mirror image it was on the right.
+            let panel_was = l.panel.x;
             for r in [
                 &mut l.stage,
                 &mut l.bar,
@@ -1200,7 +1335,13 @@ impl Layout {
                 &mut l.win_min,
                 &mut l.win_max,
                 &mut l.win_close,
-                &mut l.panel,
+            ] {
+                r.x += panel_w;
+            }
+            // Then the panel block itself goes to the left edge, and everything
+            // inside it flips about the panel's own axis — the window may have
+            // an AI strip on its right, so `w_all` is not the mirror line.
+            for r in [
                 &mut l.panel_view,
                 &mut l.panel_sort,
                 &mut l.panel_history,
@@ -1215,8 +1356,10 @@ impl Layout {
                 &mut l.hist_clear,
                 &mut l.new_list,
             ] {
-                r.x = w_all - r.x - r.w;
+                let inside = r.x - panel_was;
+                r.x = panel_w - inside - r.w;
             }
+            l.panel.x = 0.0;
             // Entry rows are laid out from `list_area.x`, so the list itself
             // keeps reading left to right.
             l.list_area.x = l.panel.x;
@@ -1433,6 +1576,28 @@ impl Layout {
         (r, rows)
     }
 
+    /// The AI module context menu at `pos`, plus its two rows.
+    pub fn ai_menu(&self, pos: (f32, f32)) -> (Rect, Vec<Rect>) {
+        let s = self.scale;
+        let w = 190.0 * s;
+        let rh = 34.0 * s;
+        let head = 6.0 * s;
+        let h = head * 2.0 + rh * 2.0;
+        let (px, py) = pos;
+        // Anchored inside the strip it was opened from.
+        let host = if self.ai.w > 0.0 { self.ai } else { self.panel };
+        let lo = host.x + 6.0 * s;
+        let hi = (host.x + host.w - w - 6.0 * s).max(lo);
+        let x = px.clamp(lo, hi);
+        let y = py.min((self.height as f32 - h - 6.0 * s).max(6.0 * s)).max(6.0 * s);
+        let r = Rect { x, y, w, h };
+        let mut rows = Vec::with_capacity(2);
+        for i in 0..2 {
+            rows.push(Rect { x: r.x + 5.0 * s, y: r.y + head + rh * i as f32, w: r.w - 10.0 * s, h: rh - 2.0 * s });
+        }
+        (r, rows)
+    }
+
     /// What the pointer at (x, y) would act on.
     pub fn hit(&self, x: f32, y: f32, state: &State) -> Option<Target> {
         let popup_open = state.menu.is_open();
@@ -1449,6 +1614,20 @@ impl Layout {
                 return None;
             }
             return Some(Target::CtxClose);
+        }
+
+        // So is the module menu inside the AI strip.
+        if state.ai_ctx.is_some() {
+            let (m, rows) = self.ai_menu(state.ctx_pos);
+            if m.contains(x, y) {
+                for (i, row) in rows.iter().enumerate() {
+                    if row.contains(x, y) {
+                        return Some(Target::AiMenuRow(i));
+                    }
+                }
+                return None;
+            }
+            return Some(Target::AiMenuClose);
         }
 
         // The settings dialog owns the whole window while it is open.
@@ -1506,6 +1685,25 @@ impl Layout {
                     return None;
                 }
             }
+        }
+
+        if self.ai.w > 0.0 && self.ai.contains(x, y) {
+            if self.ai_reload.contains(x, y) {
+                return Some(Target::AiReload);
+            }
+            if self.ai_add.contains(x, y) {
+                return Some(Target::AiAdd);
+            }
+            // The foot of the strip is the path of the module list: clicking it
+            // opens that file in the editor.
+            if y >= self.ai.y + self.ai.h - 34.0 * self.scale {
+                return Some(Target::AiEdit);
+            }
+            if self.ai_list.contains(x, y) {
+                let i = ((y - self.ai_list.y) / self.ai_row_h).max(0.0) as usize;
+                return Some(Target::AiTool(i));
+            }
+            return None;
         }
 
         if self.in_panel(x) {
@@ -1666,6 +1864,7 @@ impl Layout {
             (self.prev, Target::Prev),
             (self.next, Target::Next),
             (self.subtitle, Target::Subtitle),
+            (self.ai_btn, Target::Ai),
             (self.speed, Target::Speed),
             (self.quality, Target::Quality),
             (self.sound, Target::Sound),
@@ -1840,6 +2039,8 @@ pub struct View {
     pub incognito: bool,
     /// Entry context menu: its rows, when one is open.
     pub ctx_menu: Option<(Rect, Vec<Rect>)>,
+    /// The open AI module context menu.
+    pub ai_ctx_menu: Option<(Rect, Vec<Rect>)>,
     /// 我的播单: its rows, and the rectangle each one occupies.
     pub fav: Vec<ViewFavRow>,
     pub fav_rects: Vec<Rect>,
@@ -1857,6 +2058,12 @@ pub struct View {
     /// Text being typed while a list is renamed.
     pub pl_editing: bool,
     pub pl_edit_text: String,
+    /// The AI strip: open or not, its modules, and where the list file lives.
+    pub ai_open: bool,
+    pub ai_rows: Vec<AiRow>,
+    pub ai_path: String,
+    /// Name of the module run last, shown while it may still be working.
+    pub ai_last: Option<String>,
 }
 
 /// One line of the 播放历史 page: a group heading, or an entry of it.
@@ -1900,35 +2107,38 @@ impl View {
             .filter_map(|&i| state.list().get(i))
             .map(|it| view_row(state, it))
             .collect();
-        let fav: Vec<ViewFavRow> = if state.tab == Tab::Fav {
-            let mut out = Vec::new();
-            for (i, list) in state.playlists.iter().enumerate() {
-                let editing = state.pl_edit == Some(i);
-                out.push(ViewFavRow::List {
-                    index: i,
-                    name: if editing && !state.pl_edit_text.is_empty() {
-                        state.pl_edit_text.clone()
-                    } else {
-                        list.name.clone()
-                    },
-                    count: list.items.len(),
-                    open: list.open,
-                    editing,
-                });
-                if list.open {
-                    for (j, it) in list.items.iter().enumerate() {
-                        out.push(ViewFavRow::Entry { list: i, item: j, row: view_row(state, it) });
+        // 我的播单: rows and their rectangles come from the same walk, so an
+        // entry scrolled out of sight can never shift the ones that are visible.
+        let (fav, fav_rects): (Vec<ViewFavRow>, Vec<Rect>) = if state.tab == Tab::Fav {
+            let mut rows = Vec::new();
+            let mut rects = Vec::new();
+            for (kind, rect) in layout.fav_layout(state) {
+                match kind {
+                    FavRow::List(i) => {
+                        let Some(list) = state.playlists.get(i) else { continue };
+                        let editing = state.pl_edit == Some(i);
+                        rows.push(ViewFavRow::List {
+                            index: i,
+                            name: if editing && !state.pl_edit_text.is_empty() {
+                                state.pl_edit_text.clone()
+                            } else {
+                                list.name.clone()
+                            },
+                            count: list.items.len(),
+                            open: list.open,
+                            editing,
+                        });
+                    }
+                    FavRow::Entry(i, j) => {
+                        let Some(it) = state.playlists.get(i).and_then(|l| l.items.get(j)) else { continue };
+                        rows.push(ViewFavRow::Entry { list: i, item: j, row: view_row(state, it) });
                     }
                 }
+                rects.push(rect);
             }
-            out
+            (rows, rects)
         } else {
-            Vec::new()
-        };
-        let fav_rects: Vec<Rect> = if state.tab == Tab::Fav {
-            layout.fav_layout(state).into_iter().map(|(_, r)| r).collect()
-        } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let hist: Vec<ViewHistRow> = if state.tab == Tab::History {
             layout
@@ -2044,6 +2254,7 @@ impl View {
             view: state.view,
             incognito: state.incognito,
             ctx_menu: state.ctx.map(|_| layout.context_menu(state.ctx_pos)),
+            ai_ctx_menu: state.ai_ctx.map(|_| layout.ai_menu(state.ctx_pos)),
             fav,
             fav_rects,
             hist,
@@ -2055,6 +2266,10 @@ impl View {
             pl_asc,
             pl_editing: state.pl_edit.is_some(),
             pl_edit_text: state.pl_edit_text.clone(),
+            ai_open: state.ai_open,
+            ai_rows: state.ai_rows.clone(),
+            ai_path: state.ai_path.clone(),
+            ai_last: state.ai_last.clone(),
         }
     }
 }
