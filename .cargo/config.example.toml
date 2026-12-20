@@ -1,0 +1,9 @@
+# 可选的本机 Cargo 设置。复制为 .cargo/config.toml 后按需修改（该文件已在 .gitignore 中）。
+# 不复制也能正常 `cargo build`。
+
+[net]
+retry = 2
+
+# Windows 上 rust-lld 通常比 link.exe 快很多，取消注释即可启用。
+# [target.x86_64-pc-windows-msvc]
+# linker = "rust-lld.exe"

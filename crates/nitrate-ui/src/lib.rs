@@ -65,6 +65,9 @@ pub struct Playlist {
     /// Which row of [`Playlist::sort_menu`] its own sorting uses.
     pub sort_row: u8,
     pub asc: bool,
+    /// When the list was made (a counter, not a clock), so the panel-wide sort
+    /// can go back to creation order.
+    pub created: u64,
 }
 
 impl Playlist {
@@ -197,6 +200,8 @@ pub enum Kind {
     Action(&'static str),
     /// Read-only value on the right.
     Info(&'static str),
+    /// A folder picker: the chosen folder (or the default) shows under the label.
+    Folder,
 }
 
 /// One row of the settings dialog.
@@ -364,6 +369,14 @@ pub static ROWS: &[Row] = &[
         kind: Kind::Action("恢复初始设置"),
     },
     // 高级设置
+    Row {
+        tab: SettingsTab::Advanced,
+        group: "截图",
+        label: "截图保存位置",
+        desc: "默认保存到系统图片文件夹；选一个文件夹后固定存到那里",
+        key: "shot_dir",
+        kind: Kind::Folder,
+    },
     Row {
         tab: SettingsTab::Advanced,
         group: "播放列表位置",
@@ -557,6 +570,9 @@ pub struct State {
     pub last_width: f32,
     pub last_height: f32,
 
+    /// Where screenshots go; empty means the system Pictures folder.
+    pub shot_dir: String,
+
     /// The AI strip is open.
     pub ai_open: bool,
     /// Modules read from the editable list outside the exe.
@@ -635,6 +651,7 @@ impl Default for State {
             hdr_on: false,
             last_width: 1280.0,
             last_height: 720.0,
+            shot_dir: String::new(),
             ai_open: false,
             ai_rows: Vec::new(),
             ai_path: String::new(),
@@ -1657,7 +1674,7 @@ impl Layout {
                     return match ROWS[idx].kind {
                         Kind::Choice(_) => None,
                         Kind::Toggle => Some(Target::OptSwitch(idx)),
-                        Kind::Action(_) => Some(Target::OptAction(idx)),
+                        Kind::Action(_) | Kind::Folder => Some(Target::OptAction(idx)),
                         Kind::Info(_) => None,
                     };
                 }
@@ -1873,14 +1890,18 @@ impl Layout {
             (self.loop_btn, Target::Loop),
            (self.list_btn, Target::List),
             (self.fullscreen, Target::Fullscreen),
-            (self.vol_pop, Target::Volume(0.0)),
         ] {
             if r.w > 0.0 && r.contains(x, y) {
-                return Some(match t {
-                    Target::Volume(_) => Target::Volume(self.volume_fraction(y)),
-                    other => other,
-                });
+                return Some(t);
             }
+        }
+        // The slider only takes clicks while it is showing. It is a 44×120 slab
+        // sitting above the speaker, so a standing hit test would swallow every
+        // click in that patch of video.
+        if (state.volume_open || matches!(state.dragging, Some(Target::Volume(_))))
+            && self.vol_pop.contains(x, y)
+        {
+            return Some(Target::Volume(self.volume_fraction(y)));
         }
         if self.timeline.contains(x, y) {
             return Some(Target::Timeline(self.timeline_fraction(x)));
@@ -1914,11 +1935,6 @@ impl Layout {
         self.bar.contains(x, y)
             || (self.panel.w > 0.0 && self.panel.contains(x, y))
             || self.top.contains(x, y)
-            || (self.volume_open_now() && self.vol_pop.contains(x, y))
-    }
-
-    fn volume_open_now(&self) -> bool {
-        true
     }
 
     pub fn max_scroll(&self, count: usize) -> f32 {
@@ -2029,6 +2045,7 @@ pub struct View {
     pub sub_size: u8,
     pub sub_border: bool,
     pub opts: Vec<u8>,
+    pub shot_dir: String,
     pub sub_visible: bool,
     pub resume_last: bool,
     pub speed_custom: bool,
@@ -2245,6 +2262,7 @@ impl View {
             sub_size: state.sub_size,
             sub_border: state.sub_border,
             opts: state.opts.clone(),
+            shot_dir: state.shot_dir.clone(),
             sub_visible: state.sub_visible,
             resume_last: state.resume_last,
             speed_custom: state.speed_custom,
@@ -2510,6 +2528,14 @@ mod tests {
             Some(Target::Volume(f)) => assert!(f < 0.1, "{f}"),
             other => panic!("{other:?}"),
         }
+
+        // While the slider is hidden its slab above the speaker must not eat
+        // clicks meant for the video.
+        let shut = State::default();
+        assert!(!matches!(l.hit(v.center_x(), v.center_y(), &shut), Some(Target::Volume(_))));
+        // Dragging keeps the slab live even if the pointer strays off it.
+        let drag = State { dragging: Some(Target::Volume(0.0)), ..State::default() };
+        assert!(matches!(l.hit(v.center_x(), v.center_y(), &drag), Some(Target::Volume(_))));
     }
 
     #[test]

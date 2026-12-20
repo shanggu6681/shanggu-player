@@ -37,11 +37,12 @@ const MEDIA_EXTENSIONS: &[&str] = &[
     "flac", "m4a", "ogg", "opus", "wav", "aac",
 ];
 
-enum UserEvent {
-    MpvWakeup,
+enum UserEvent {    MpvWakeup,
     UpdateChecked(Result<update::Outcome, String>),
-    UpdateStarted(Result<(), String>),
-    Thumb(String, Thumb),
+    UpdateStarted,
+    /// A batch of finished pictures. Batches, not one event per file: the UI
+    /// then merges them and repaints once instead of once per card.
+    ThumbBatch(Vec<(String, Thumb)>),
     Probe(String, f64),
     /// Another launch handed us a file to play (重复打开视频 = 替换当前视频).
     OpenPath(String),
@@ -71,8 +72,25 @@ struct App {
     last_thumbs: u64,
     thumbs: HashMap<String, Thumb>,
     thumbs_version: u64,
-    thumb_tx: mpsc::Sender<ThumbJob>,
+    thumb_tx: ThumbQ,
     probe_tx: mpsc::Sender<String>,
+    /// Files a thumbnail was already queued for, so repeated layout passes do
+    /// not fill the queue with the same file again and again.
+    thumb_pending: std::collections::HashSet<String>,
+    /// Bumped every time the wanted set is rebuilt (a list opened or closed,
+    /// files added). Jobs from older generations are dropped by the workers.
+    thumb_gen: Arc<std::sync::atomic::AtomicU64>,
+    /// Fingerprint of the wanted set: a new value means rebuild the queue.
+    thumb_seen: Option<u64>,
+    /// Fingerprint of the list the last metadata pass saw, and when it ran, so
+    /// the per-frame pass becomes a cheap comparison when nothing changed.
+    meta_seen: Option<(bool, u8, usize, usize, usize)>,
+    meta_at: Instant,
+    /// Files ffprobe was asked about recently, so repeated layout passes do not
+    /// launch it again for the same entry.
+    probed: std::collections::HashMap<String, Instant>,
+    /// When the event loop last ran, for measuring stalls.
+    last_tick: Instant,
     last_activity: Instant,
     pending_click: Option<Instant>,
     toast_until: Option<Instant>,
@@ -80,6 +98,20 @@ struct App {
     hwdec: String,
     launched: Instant,
     first_frame: Option<Duration>,
+    /// A seek asked for while the file was still opening, in seconds; replayed
+    /// once mpv reports 文件已加载.
+    pending_seek: Option<(f64, bool)>,
+    /// QUARK_SEEK_AT: seconds after launch at which the bar is poked to 50%, so
+    /// the seek path can be timed without a mouse.
+    seek_test: Option<f64>,
+    /// Where a seek is heading, and when it was asked for. Until mpv's clock
+    /// lands there its old `time-pos` reports keep coming, and writing them into
+    /// the bar made a click look like it did nothing for a second or two.
+    seek_target: Option<(f64, Instant)>,
+    /// When the current file started waiting for a duration it did not know.
+    dur_wait: Option<(Instant, bool)>,
+    /// Set once the QUARK_SHOT snapshot aid has taken its one screenshot.
+    shot_done: bool,
     smoke_until: Option<Instant>,
     finished: bool,
     proxy: EventLoopProxy<UserEvent>,
@@ -206,6 +238,14 @@ fn forward_open(dir: &Path, path: &str) -> bool {
     std::fs::write(inbox.join(format!("open-{stamp}.txt")), path).is_ok()
 }
 
+/// File name only: the log should not carry full paths.
+fn short(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "?".to_owned())
+}
+
 /// 替换模式: the running window watches `inbox` and plays whatever lands there.
 fn spawn_inbox_watcher(dir: PathBuf, proxy: EventLoopProxy<UserEvent>) {
     let _ = std::thread::Builder::new().name("shanggu-inbox".into()).spawn(move || {
@@ -307,9 +347,46 @@ struct ThumbJob {
     w: u32,
     h: u32,
     dir: PathBuf,
+    /// Length already known, so the worker need not run ffprobe of its own.
+    duration: f64,
+    /// Queue generation. The list the user is looking at defines one; jobs from
+    /// an older one (a list they already closed) are dropped unanswered.
+    gen_id: u64,
 }
 
-fn thumb_for(path: &str, w: u32, h: u32, dir: &Path) -> Option<Thumb> {
+/// One queue shared by the thumbnail workers. Order in the queue *is* the
+/// priority: 此电脑 first, then the lists the user has expanded, then whatever
+/// else is on screen.
+type ThumbQ = Arc<(std::sync::Mutex<std::collections::VecDeque<ThumbJob>>, std::sync::Condvar)>;
+
+/// Nothing queues past this: a list of thousands would otherwise hand the
+/// workers minutes of work for cards nobody is looking at.
+const THUMB_QUEUE_MAX: usize = 400;
+
+fn queue_thumb(q: &ThumbQ, job: ThumbJob) {
+    let (lock, ready) = &**q;
+    if let Ok(mut g) = lock.lock() {
+        if g.len() >= THUMB_QUEUE_MAX {
+            return;
+        }
+        g.push_back(job);
+        ready.notify_one();
+    }
+}
+
+fn clear_thumb_queue(q: &ThumbQ) {
+    let (lock, _) = &**q;
+    if let Ok(mut g) = lock.lock() {
+        g.clear();
+    }
+}
+
+fn thumb_queue_len(q: &ThumbQ) -> usize {
+    let (lock, _) = &**q;
+    lock.lock().map(|g| g.len()).unwrap_or(0)
+}
+
+fn thumb_for(path: &str, w: u32, h: u32, dir: &Path, duration: f64) -> Option<Thumb> {
     let stamp: u64 = {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -321,7 +398,7 @@ fn thumb_for(path: &str, w: u32, h: u32, dir: &Path) -> Option<Thumb> {
         let ffmpeg = tool("ffmpeg")?;
         let size = format!("{w}:{h}");
         let filter = format!("scale={size}:force_original_aspect_ratio=increase,crop={size}");
-        let dur = probe_duration(path);
+        let dur = if duration > 0.0 { duration } else { probe_duration(path) };
         let at = if dur > 4.0 { format!("{:.3}", dur * 0.12) } else { "0.4".to_owned() };
         let out = cache.to_string_lossy().into_owned();
         run_quiet(&ffmpeg, &["-y", "-v", "error", "-ss", &at, "-i", path, "-frames:v", "1", "-vf", &filter, "-pix_fmt", "rgba", &out])?;
@@ -356,34 +433,79 @@ fn thumb_for(path: &str, w: u32, h: u32, dir: &Path) -> Option<Thumb> {
     Some(Thumb { width: iw, height: ih, rgba })
 }
 
-fn spawn_thumb_worker(proxy: EventLoopProxy<UserEvent>) -> mpsc::Sender<ThumbJob> {
-    let (tx, rx) = mpsc::channel::<ThumbJob>();
-    let rx = Arc::new(std::sync::Mutex::new(rx));
-    // Three at a time: each thumbnail costs an ffmpeg start, and a long list
-    // would otherwise fill in painfully slowly.
-    for n in 0..3 {
-        let rx = rx.clone();
+fn spawn_thumb_worker(
+    proxy: EventLoopProxy<UserEvent>,
+    q: ThumbQ,
+    gen_id: Arc<std::sync::atomic::AtomicU64>,
+) -> ThumbQ {
+    // Two workers at the lowest priority. The queue order decides what they do,
+    // so there is no per-job pacing any more: the list the user is looking at
+    // fills as fast as the disk allows.
+    for n in 0..2 {
+        let q = q.clone();
         let proxy = proxy.clone();
+        let gen_id = gen_id.clone();
         std::thread::Builder::new()
             .name(format!("quark-thumbs-{n}"))
             .spawn(move || {
+                #[cfg(windows)]
+                {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST,
+                    };
+                    // SAFETY: plain thread-local query.
+                    unsafe {
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                    }
+                }
+                let mut batch: Vec<(String, Thumb)> = Vec::new();
                 loop {
                     let job = {
-                        let guard = match rx.lock() {
+                        let (lock, ready) = &*q;
+                        let guard = match lock.lock() {
                             Ok(g) => g,
                             Err(_) => return,
                         };
-                        guard.recv()
+                        let mut guard = if guard.is_empty() {
+                            match ready.wait_timeout(guard, Duration::from_millis(200)) {
+                                Ok((g, _)) => g,
+                                Err(_) => return,
+                            }
+                        } else {
+                            guard
+                        };
+                        guard.pop_front()
                     };
-                    let Ok(job) = job else { return };
-                    if let Some(t) = thumb_for(&job.path, job.w, job.h, &job.dir) {
-                        let _ = proxy.send_event(UserEvent::Thumb(job.path, t));
+                    let Some(job) = job else {
+                        // Nothing queued: hand over whatever is already finished
+                        // so a last batch never sits in memory.
+                        if !batch.is_empty() {
+                            let done = std::mem::take(&mut batch);
+                            let _ = proxy.send_event(UserEvent::ThumbBatch(done));
+                        }
+                        continue;
+                    };
+                    // A list the user already closed: skip its leftover work.
+                    if job.gen_id != gen_id.load(Ordering::Relaxed) {
+                        continue;
                     }
+                    // A picture that cannot be made still has to release the
+                    // entry (an empty thumb), or it stays "pending" forever.
+                    let made = thumb_for(&job.path, job.w, job.h, &job.dir, job.duration)
+                        .unwrap_or(Thumb { width: 0, height: 0, rgba: Vec::new() });
+                    batch.push((job.path, made));
+                    // Six at a time, or immediately when nothing is left: the UI
+                    // then merges a batch and repaints once for six cards.
+                    if batch.len() >= 6 || thumb_queue_len(&q) == 0 {
+                        let done = std::mem::take(&mut batch);
+                        let _ = proxy.send_event(UserEvent::ThumbBatch(done));
+                    }
+                    std::thread::sleep(Duration::from_millis(12));
                 }
             })
             .ok();
     }
-    tx
+    q
 }
 
 fn spawn_probe_worker(proxy: EventLoopProxy<UserEvent>) -> mpsc::Sender<String> {
@@ -464,7 +586,9 @@ pub fn run(options: Options) -> Result<(), String> {
         let _ = wake.send_event(UserEvent::MpvWakeup);
     });
 
-    let remote = is_remote_session();
+    // QUARK_REMOTE pretends to be an RDP session, so the snapshot test can
+    // prove both paths draw the same bar.
+    let remote = is_remote_session() || std::env::var_os("QUARK_REMOTE").is_some();
     let smoke_until = options.smoke.map(|s| Instant::now() + Duration::from_secs_f64(s));
     let dir = data_dir();
     let mut state = State { remote, ..State::default() };
@@ -489,6 +613,11 @@ pub fn run(options: Options) -> Result<(), String> {
         return Ok(());
     }
     spawn_inbox_watcher(dir.clone(), proxy.clone());
+    let thumb_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let thumb_q: ThumbQ = Arc::new((
+        std::sync::Mutex::new(std::collections::VecDeque::new()),
+        std::sync::Condvar::new(),
+    ));
     let mut app = App {
         options,
         mpv,
@@ -501,11 +630,18 @@ pub fn run(options: Options) -> Result<(), String> {
         last_thumbs: u64::MAX,
         thumbs: HashMap::new(),
         thumbs_version: 0,
-        thumb_tx: spawn_thumb_worker(proxy.clone()),
+        thumb_tx: spawn_thumb_worker(proxy.clone(), thumb_q, thumb_gen.clone()),
+        thumb_pending: std::collections::HashSet::new(),
+        thumb_gen,
+        thumb_seen: None,
+        meta_seen: None,
+        meta_at: Instant::now(),
+        last_tick: Instant::now(),
         probe_tx: {
             let tx = spawn_probe_worker(proxy.clone());
             tx
         },
+        probed: std::collections::HashMap::new(),
         last_activity: Instant::now(),
         pending_click: None,
         toast_until: None,
@@ -513,6 +649,11 @@ pub fn run(options: Options) -> Result<(), String> {
         hwdec: String::new(),
         launched: Instant::now(),
         first_frame: None,
+        pending_seek: None,
+        seek_test: std::env::var("QUARK_SEEK_AT").ok().and_then(|v| v.trim().parse::<f64>().ok()),
+        seek_target: None,
+        dur_wait: None,
+        shot_done: false,
         smoke_until,
         finished: false,
         proxy,
@@ -615,6 +756,16 @@ pub fn run(options: Options) -> Result<(), String> {
     }
     app.apply_saved_opts();
     // Snapshot aid: fire one settings action (清除缓存 等) without a mouse.
+    // Snapshot aid: the settings dialog open on a given tab.
+    if let Ok(v) = std::env::var("QUARK_SETTINGS") {
+        app.state.menu = Menu::Settings;
+        if let Ok(n) = v.trim().parse::<usize>()
+            && let Some(tab) = SettingsTab::ALL.get(n)
+        {
+            app.state.settings_tab = *tab;
+        }
+    }
+
     if let Ok(k) = std::env::var("QUARK_ACTION")
         && let Some(i) = nitrate_ui::row_index(&k)
     {
@@ -756,6 +907,10 @@ fn apply_prefs(state: &mut State, dir: &Path) {
         let Some((key, value)) = line.split_once('\t') else { continue };
         // Size and height are the float preferences, so they are read before
         // the u8 path.
+        if key == "shot_dir" {
+            state.shot_dir = value.trim().to_owned();
+            continue;
+        }
         if key == "last_height" || key == "last_width" {
             if let Ok(v) = value.trim().parse::<f32>() {
                 if key == "last_height" && (240.0..=5000.0).contains(&v) {
@@ -829,11 +984,16 @@ fn load_lists(file: &Path) -> Vec<Playlist> {
     let mut out: Vec<Playlist> = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("list\t") {
-            out.push(Playlist { name: rest.to_owned(), asc: true, ..Playlist::default() });
+            // 1-based counter, so the panel sort can restore creation order even
+            // for files written before `created` existed.
+            let created = out.len() as u64 + 1;
+            out.push(Playlist { name: rest.to_owned(), asc: true, created, ..Playlist::default() });
             continue;
         }
         let Some(list) = out.last_mut() else { continue };
-        if let Some(v) = line.strip_prefix("sort\t") {
+        if let Some(v) = line.strip_prefix("created\t") {
+            list.created = v.trim().parse().unwrap_or(list.created);
+        } else if let Some(v) = line.strip_prefix("sort\t") {
             list.sort_row = v.trim().parse::<u8>().unwrap_or(0).min(4);
         } else if let Some(v) = line.strip_prefix("asc\t") {
             list.asc = v.trim() != "0";
@@ -866,8 +1026,9 @@ fn save_lists(lists: &[Playlist], file: &Path) {
     let mut out = String::new();
     for l in lists {
         out.push_str(&format!(
-            "list\t{}\nsort\t{}\nasc\t{}\nopen\t{}\n",
+            "list\t{}\ncreated\t{}\nsort\t{}\nasc\t{}\nopen\t{}\n",
             l.name,
+            l.created,
             l.sort_row,
             u8::from(l.asc),
             u8::from(l.open)
@@ -893,14 +1054,6 @@ fn sort_list(l: &mut Playlist) {
     if !l.asc {
         l.items.reverse();
     }
-}
-
-/// The image formats a playlist accepts.
-fn accepted_media(p: &Path) -> bool {
-    p.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| MEDIA_EXTENSIONS.iter().any(|m| m.eq_ignore_ascii_case(e)))
-        .unwrap_or(false)
 }
 
 /// Opens the user's file manager with the file selected.
@@ -1080,7 +1233,7 @@ fn install_border(hwnd: isize) {
         let prev = GetWindowLongPtrW(h, GWLP_WNDPROC);
         if prev != 0 && PREV_WNDPROC.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             PREV_WNDPROC.store(prev, std::sync::atomic::Ordering::Relaxed);
-            SetWindowLongPtrW(h, GWLP_WNDPROC, border_proc as usize as isize);
+            SetWindowLongPtrW(h, GWLP_WNDPROC, border_proc as *const () as usize as isize);
         }
     }
 }
@@ -1143,8 +1296,13 @@ impl App {
     }
 
     fn command(&self, args: &[&str]) {
+        let t0 = Instant::now();
         if let Err(e) = self.mpv.command(args) {
             eprintln!("quark: mpv {args:?}: {e}");
+        }
+        let ms = t0.elapsed().as_millis();
+        if ms >= 40 {
+            self.diag_slow(&format!("mpv cmd {:?} took {ms} ms", args.first().unwrap_or(&"?")));
         }
     }
 
@@ -1191,6 +1349,7 @@ impl App {
         }
         out.push_str(&format!("last_width\t{:.0}\n", self.state.last_width));
         out.push_str(&format!("last_height\t{:.0}\n", self.state.last_height));
+        out.push_str(&format!("shot_dir\t{}\n", self.state.shot_dir));
         let _ = std::fs::write(self.prefs_path(), out);
     }
 
@@ -1422,6 +1581,21 @@ impl App {
                 self.toast("已恢复初始设置");
             }
             "default_app" => self.toast("已登记到「打开方式」，可在系统设置里设为默认"),
+            // 截图保存位置: pick a folder; an empty value means Pictures.
+            "shot_dir" => {
+                let start = self.shot_dir();
+                let Some(dir) = rfd::FileDialog::new()
+                    .set_title("选择截图保存文件夹")
+                    .set_directory(&start)
+                    .pick_folder()
+                else {
+                    return;
+                };
+                self.state.shot_dir = dir.to_string_lossy().into_owned();
+                self.save_prefs();
+                self.toast("截图将保存到这里");
+                self.refresh();
+            }
             _ => {}
         }
     }
@@ -1530,6 +1704,11 @@ impl App {
         self.state.message = None;
         self.loading = true;
         self.finished_item = None;
+        self.pending_seek = None;
+        self.diag_slow(&format!("open {} dur={:.2}", short(path), self.state.duration));
+        // The 此电脑 pictures start right away: opening the panel always lands
+        // on that tab, so the cards are ready before the list is even asked for.
+        self.thumb_seen = None;
         self.command(&["loadfile", path, "replace"]);
     }
 
@@ -1774,11 +1953,15 @@ impl App {
         let Some(item) = self.state.items.get(index) else { return };
         let path = item.path.clone();
         let title = item.name.clone();
+        let known = item.duration;
         self.state.current = Some(index);
         self.state.title = title;
         self.state.has_file = true;
         self.state.position = 0.0;
-        self.state.duration = 0.0;
+        // Reuse the duration the list already measured: waiting for mpv to
+        // report it keeps the bar dead for the first seconds of the file.
+        self.state.duration = known.max(0.0);
+        self.dur_wait = if known > 0.0 { None } else { Some((Instant::now(), false)) };
         self.open(&path);
         self.note_history();
         self.activity();
@@ -1830,9 +2013,20 @@ impl App {
     }
 
     fn request_missing_metadata(&mut self) {
+        // No layout yet (window still being created) means no sizes to ask for;
+        // do not consume the fingerprint with a pass that did nothing.
         let Some(l) = self.layout() else { return };
+        // Nothing about the list changed since the last pass: skip the walk
+        // entirely. This runs from the event loop every frame.
+        let sig = self.meta_sig();
+        if self.meta_seen == Some(sig) && self.meta_at.elapsed() < Duration::from_millis(400) {
+            return;
+        }
+        self.meta_seen = Some(sig);
+        self.meta_at = Instant::now();
         let s = l.scale;
         let (w, h) = ((l.thumb_w * s).round() as u32, (l.thumb_h * s).round() as u32);
+        // Durations feed the progress bar, so they are requested for every list.
         let mut asked: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let lists = self.state.playlists.iter().flat_map(|l| l.items.iter());
         for item in self.state.items.iter().chain(self.state.history.iter()).chain(lists) {
@@ -1840,22 +2034,170 @@ impl App {
             if !asked.insert(item.path.as_str()) {
                 continue;
             }
-            if !self.thumbs.contains_key(&item.path) {
-                let _ = self.thumb_tx.send(ThumbJob { path: item.path.clone(), w, h, dir: self.data_dir.clone() });
-            }
             if item.duration <= 0.0 {
-                let _ = self.probe_tx.send(item.path.clone());
+                // Resizes and list changes call this again and again; running
+                // ffprobe on the same file every time kept the disk busy and
+                // made seeking on a big file feel sluggish.
+                let fresh = self
+                    .probed
+                    .get(&item.path)
+                    .is_none_or(|t| t.elapsed() > Duration::from_secs(10));
+                if fresh {
+                    self.probed.insert(item.path.clone(), Instant::now());
+                    let _ = self.probe_tx.send(item.path.clone());
+                }
             }
+        }
+        // Pictures: the wanted set is rebuilt whenever it changes, and the queue
+        // order is the priority order.
+        let tsig = self.thumb_sig();
+        if self.thumb_seen != Some(tsig) {
+            self.thumb_seen = Some(tsig);
+            self.rebuild_thumb_queue(w, h);
         }
     }
 
+    /// What the list is showing in terms of thumbnails: which files, and which
+    /// playlists are expanded. A change here means the queue is rebuilt.
+    fn thumb_sig(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.state.items.len().hash(&mut h);
+        self.state.history.len().hash(&mut h);
+        self.state
+            .items
+            .iter()
+            .map(|i| i.path.as_str())
+            .collect::<Vec<_>>()
+            .hash(&mut h);
+        for l in &self.state.playlists {
+            l.name.hash(&mut h);
+            l.items.len().hash(&mut h);
+            l.open.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Builds the work list from scratch, in priority order: 此电脑 first (the
+    /// tab the panel always opens on), then the playlists the user has expanded,
+    /// in panel order. A closed playlist gets no pictures at all.
+    fn rebuild_thumb_queue(&mut self, w: u32, h: u32) {
+        let gen_id = self.thumb_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        // Anything still queued belongs to the old list; the generation check
+        // also makes a job already in a worker's hands obsolete.
+        clear_thumb_queue(&self.thumb_tx);
+        self.thumb_pending.clear();
+        let mut order: Vec<(String, f64)> = Vec::new();
+        let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let want = |items: &[Item],
+                        taken: &mut std::collections::HashSet<String>,
+                        order: &mut Vec<(String, f64)>,
+                        have: &HashMap<String, Thumb>| {
+            for item in items {
+                if have.contains_key(&item.path) {
+                    continue;
+                }
+                // The same file can sit in 此电脑 and in an expanded playlist.
+                if !taken.insert(item.path.clone()) {
+                    continue;
+                }
+                order.push((item.path.clone(), item.duration));
+            }
+        };
+        want(&self.state.items, &mut taken, &mut order, &self.thumbs);
+        for l in &self.state.playlists {
+            if l.open {
+                want(&l.items, &mut taken, &mut order, &self.thumbs);
+            }
+        }
+        if self.state.panel && self.state.tab == Tab::History {
+            want(&self.state.history, &mut taken, &mut order, &self.thumbs);
+        }
+        let dir = self.data_dir.clone();
+        let queued = order.len();
+        for (path, duration) in order {
+            self.thumb_pending.insert(path.clone());
+            queue_thumb(
+                &self.thumb_tx,
+                ThumbJob { path, w, h, dir: dir.clone(), duration, gen_id },
+            );
+        }
+        self.diag_slow(&format!("thumb queue rebuilt: {queued} jobs (gen {gen_id})"));
+    }
+
+    /// Fingerprint of what the list currently shows; part of the per-frame
+    /// metadata pass shortcut.
+    fn meta_sig(&self) -> (bool, u8, usize, usize, usize) {
+        let tab = match self.state.tab {
+            Tab::Local => 0u8,
+            Tab::Fav => 1,
+            Tab::History => 2,
+        };
+        (
+            self.state.panel,
+            tab,
+            self.state.items.len(),
+            self.state.playlists.len(),
+            self.state.view.index(),
+        )
+    }
+
     fn save_playlist(&self) {
+        let t0 = Instant::now();
         // 此电脑 is a real, persistent playlist: a removal or a reorder has to
         // survive a restart even while 无痕浏览 is on. Only the entries that
         // 无痕 pulled in for this session are kept off the disk.
         write_playlist(&self.state.items, &self.volatile, &self.data_dir.join("playlist.txt"));
         let _ = std::fs::write(self.data_dir.join("favs.txt"), self.state.favs.join("\n"));
         save_items(&self.state.history, &self.data_dir.join("history.txt"));
+        let ms = t0.elapsed().as_millis();
+        if ms >= 40 {
+            self.diag_slow(&format!("save_playlist took {ms} ms ({} items)", self.state.items.len()));
+        }
+    }
+
+    /// Notes a duration becoming known, logging it when it took noticeably long
+    /// — that is exactly the "bar does nothing at first" case.
+    fn note_duration(&mut self, d: f64) {
+        if let Some((wait, _)) = self.dur_wait.take() {
+            let ms = wait.elapsed().as_millis();
+            if ms >= 500 {
+                self.diag_slow(&format!("duration {d:.1} known after {ms} ms"));
+            }
+        }
+    }
+
+    /// Re-orders whatever the open tab is showing: the 此电脑 entries on the
+    /// local tab, the 播单 themselves on 我的播单.
+    fn apply_order(&mut self) {
+        if self.state.tab == Tab::Fav {
+            self.sort_lists();
+            self.save_lists();
+        } else {
+            self.apply_sort();
+        }
+    }
+
+    /// Orders the 播单 rows by the panel's sort key. Size and time read the
+    /// entries inside each list, which is what makes those two orders mean
+    /// something on a page of lists.
+    fn sort_lists(&mut self) {
+        let (key, asc) = (self.state.sort, self.state.sort_asc);
+        let total = |l: &Playlist| l.items.iter().map(|i| i.size).sum::<u64>();
+        let newest = |l: &Playlist| l.items.iter().map(|i| i.mtime).max().unwrap_or(0);
+        self.state.playlists.sort_by(|a, b| {
+            let o = match key {
+                SortKey::Added => a.created.cmp(&b.created),
+                SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortKey::Size => total(a).cmp(&total(b)),
+                SortKey::Time => newest(a).cmp(&newest(b)),
+            };
+            if asc { o } else { o.reverse() }
+        });
+        self.state.pl_sort = None;
+        self.state.pl_add = None;
+        self.state.pl_edit = None;
+        self.state.scroll = 0.0;
     }
 
     /// Re-orders the playlist in place, keeping the playing entry selected.
@@ -2014,6 +2356,10 @@ impl App {
             self.state.ai_open = false;
         }
         self.state.panel = !self.state.panel;
+        if self.state.panel {
+            // Force the metadata pass on the next frame, not 400 ms later.
+            self.meta_seen = None;
+        }
         let s = w.scale_factor() as f32;
         let panel = PANEL_W * s;
         let now_panel = if self.state.panel { panel } else { 0.0 };
@@ -2385,17 +2731,45 @@ impl App {
         self.toast(if self.state.pinned { "窗口已置顶" } else { "取消置顶" });
     }
 
+    /// Where screenshots land: the folder picked in settings, else the user's
+    /// Pictures folder, else the cache under `%LOCALAPPDATA%`.
+    fn shot_dir(&self) -> PathBuf {
+        let chosen = self.state.shot_dir.trim();
+        if !chosen.is_empty() {
+            let p = PathBuf::from(chosen);
+            if p.is_dir() {
+                return p;
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let pics = PathBuf::from(home).join("Pictures");
+            if pics.is_dir() {
+                return pics;
+            }
+        }
+        self.data_dir.join("shots")
+    }
+
     fn screenshot(&mut self) {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
+            .map(|d| d.as_secs())
             .unwrap_or(0);
-        let path = self.data_dir.join("shots").join(format!("shot-{stamp}.png"));
+        let dir = self.shot_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        // The name starts with the video's own, so a folder full of shots still
+        // says which film each one came from.
+        let stem = self
+            .current_item_path()
+            .and_then(|p| {
+                Path::new(&p).file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "截图".to_owned());
+        let path = dir.join(format!("{stem}-{stamp}.png"));
         let p = path.to_string_lossy().into_owned();
         self.command(&["screenshot-to-file", &p, "video"]);
-        self.toast("截图已保存");
+        self.toast(format!("截图已保存到 {}", dir.display()));
     }
-
     fn pick_subtitle(&mut self) {
         let Some(path) = rfd::FileDialog::new().add_filter("字幕", &["srt", "ass", "ssa", "vtt", "sub"]).pick_file() else {
             return;
@@ -2404,10 +2778,18 @@ impl App {
         self.toast("字幕已加载");
     }
 
-    fn seek_fraction(&self, f: f64, exact: bool) {
+    fn seek_fraction(&mut self, f: f64, exact: bool) {
         if self.state.duration > 0.0 {
             let t = format!("{:.3}", f * self.state.duration);
+            self.diag(format!("seek f={f:.3} t={t} loading={}", self.loading));
+            if self.loading {
+                // mpv drops seeks that arrive before the file is loaded; hold
+                // the request and fire it on FileLoaded instead.
+                self.pending_seek = Some((f * self.state.duration, exact));
+                return;
+            }
             self.command(&["seek", &t, if exact { "absolute+exact" } else { "absolute+keyframes" }]);
+            self.seek_target = Some((f * self.state.duration, Instant::now()));
         }
     }
 
@@ -2420,6 +2802,36 @@ impl App {
         }
     }
 
+    /// `<data dir>/diag.log` when QUARK_DIAG is set: a timeline of opening,
+    /// duration arriving and seeks, used to chase "the bar is dead at first".
+    fn diag(&self, text: impl AsRef<str>) {
+        if std::env::var_os("QUARK_DIAG").is_some() {
+            self.diag_write(text.as_ref());
+        }
+    }
+
+    /// Always written, but only for the handful of events that felt slow, so a
+    /// player that misbehaves on a real file leaves evidence behind without a
+    /// command line. Trimmed to the last 64 KB each launch.
+    fn diag_slow(&self, text: &str) {
+        self.diag_write(text);
+    }
+
+    fn diag_write(&self, text: &str) {
+        use std::io::Write;
+        let path = self.data_dir.join("diag.log");
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() > 64 * 1024
+            && let Ok(old) = std::fs::read(&path)
+        {
+            let keep = &old[old.len().saturating_sub(32 * 1024)..];
+            let _ = std::fs::write(&path, keep);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{:>9.3}s  {}", self.launched.elapsed().as_secs_f64(), text);
+        }
+    }
+
     fn activity(&mut self) {
         self.last_activity = Instant::now();
     }
@@ -2429,6 +2841,7 @@ impl App {
             match event {
                 Event::Shutdown => event_loop.exit(),
                 Event::FileLoaded => {
+                    self.diag_slow("FileLoaded");
                     self.loading = false;
                     self.finished_item = None;
                     self.state.has_file = true;
@@ -2436,11 +2849,23 @@ impl App {
                     // The filter chain only sticks once a video track exists:
                     // loadfile resets it, so it goes on again here.
                     self.apply_filters();
+                    // A click on the bar while the file was opening waited its
+                    // turn; it lands now that mpv can take it.
+                    if let Some((t, exact)) = self.pending_seek.take() {
+                        self.command(&[
+                            "seek",
+                            &format!("{t:.3}"),
+                            if exact { "absolute+exact" } else { "absolute+keyframes" },
+                        ]);
+                        self.seek_target = Some((t, Instant::now()));
+                    }
                     self.activity();
                 }
                 Event::PlaybackRestart if self.first_frame.is_none() && self.state.has_file => {
                     self.first_frame = Some(self.launched.elapsed());
                 }
+                // The seek has landed: let the clock drive the bar again.
+                Event::PlaybackRestart => self.seek_target = None,
                 Event::EndFile { reason: EndReason::Error, error } => {
                     let why = error.map(|e| e.message).unwrap_or_else(|| "未知错误".into());
                     self.state.message = Some(format!("这个文件播不了：{why}"));
@@ -2453,6 +2878,28 @@ impl App {
                 }
                 Event::PropertyChange { id, value, .. } => match (id, value) {
                     (P_TIME, Value::Double(t)) => {
+                        // Until mpv's clock reaches the seek target it keeps
+                        // reporting the old position; writing that into the bar
+                        // snapped the handle back and made the click feel dead.
+                        let waiting = match self.seek_target {
+                            Some((target, at)) => {
+                                if (t - target).abs() <= 1.5 || at.elapsed() >= Duration::from_secs(2) {
+                                    self.seek_target = None;
+                                    let ms = at.elapsed().as_millis();
+                                    if ms >= 500 {
+                                        self.diag_slow(&format!("seek to {target:.1}s landed after {ms} ms"));
+                                    }
+                                    false
+                                } else {
+                                    true
+                                }
+                            }
+                            None => false,
+                        };
+                        if !waiting {
+                        if self.state.position == 0.0 || (t - self.state.position).abs() > 0.5 {
+                            self.diag(format!("time-pos {t:.2}"));
+                        }
                         // 有些 libmpv 版本在 keep-open 到片尾时既不发 end-file，
                         // 也不把 eof-reached 变真，所以时钟顶到片尾也算播完。
                         let ended = self.state.duration > 0.5
@@ -2463,9 +2910,12 @@ impl App {
                         if ended {
                             self.on_finished();
                         }
+                        }
                     }
                     (P_TIME, Value::None) => self.state.position = 0.0,
                     (P_DURATION, Value::Double(d)) => {
+                        self.diag(format!("mpv duration={d:.2}"));
+                        self.note_duration(d);
                         self.state.duration = d;
                         if let Some(i) = self.state.current
                             && let Some(item) = self.state.items.get_mut(i)
@@ -2474,7 +2924,12 @@ impl App {
                             item.duration = d;
                         }
                     }
-                    (P_DURATION, Value::None) => self.state.duration = 0.0,
+                    // `loadfile` blanks the property while the new file is
+                    // opening. Wiping the duration here would throw away the one
+                    // ffprobe already measured and leave the bar unseekable
+                    // until mpv reported it again, seconds later. Opening a file
+                    // resets the value on its own.
+                    (P_DURATION, Value::None) => {}
                     (P_PAUSE, Value::Flag(p)) => {
                         self.state.paused = p;
                         self.activity();
@@ -2591,11 +3046,16 @@ impl App {
             || (inside && (over_controls || self.last_activity.elapsed() < HIDE_AFTER));
         self.state.controls_visible = visible;
         w.set_cursor_visible(visible);
+        let t_paint = Instant::now();
         let view = View::new(&self.state, layout);
         if self.last_view.as_ref() == Some(&view) && self.last_thumbs == self.thumbs_version {
             return;
         }
         let layers = nitrate_ui::paint(&view, &self.fonts, &self.thumbs);
+        let paint_ms = t_paint.elapsed().as_millis();
+        if paint_ms >= 40 {
+            self.diag_slow(&format!("paint {paint_ms} ms ({} thumbs)", self.thumbs.len()));
+        }
         if let Some(p) = &self.presenter {
             p.set_layers(Arc::new(layers));
         }
@@ -2807,17 +3267,17 @@ impl App {
                 0..=3 => {
                     self.state.sort = [SortKey::Added, SortKey::Name, SortKey::Size, SortKey::Time][i];
                     self.state.sort_open = false;
-                    self.apply_sort();
+                    self.apply_order();
                 }
                 4 => {
                     self.state.sort_asc = true;
                     self.state.sort_open = false;
-                    self.apply_sort();
+                    self.apply_order();
                 }
                 _ => {
                     self.state.sort_asc = false;
                     self.state.sort_open = false;
-                    self.apply_sort();
+                    self.apply_order();
                 }
             },
             Target::PanelHistory => {
@@ -2967,8 +3427,10 @@ impl App {
                 self.add_to_list(i, true);
             }
             Target::NewList => {
+                let created = self.state.playlists.iter().map(|l| l.created).max().unwrap_or(0) + 1;
                 self.state.playlists.push(Playlist {
                     name: String::new(),
+                    created,
                     ..Playlist::default()
                 });
                 let i = self.state.playlists.len() - 1;
@@ -3125,7 +3587,14 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::MpvWakeup => self.drain_mpv(event_loop),
+            UserEvent::MpvWakeup => {
+                let t0 = Instant::now();
+                self.drain_mpv(event_loop);
+                let ms = t0.elapsed().as_millis();
+                if ms >= 40 {
+                    self.diag_slow(&format!("drain_mpv {ms} ms"));
+                }
+            }
             UserEvent::OpenPath(path) => {
                 // 重复打开视频 = 替换当前视频: the other launch handed us a file.
                 self.play_path(&path);
@@ -3136,14 +3605,42 @@ impl ApplicationHandler<UserEvent> for App {
                 Ok(_) => {}
                 Err(e) => eprintln!("quark: update check failed: {e}"),
             },
-            UserEvent::UpdateStarted(_) => {}
-            UserEvent::Thumb(path, thumb) => {
-                self.thumbs.insert(path, thumb);
-                self.thumbs_version += 1;
+            UserEvent::UpdateStarted => {}
+            UserEvent::ThumbBatch(batch) => {
+                // One merge, one version bump, one repaint for the whole batch.
+                for (path, thumb) in batch {
+                    self.thumb_pending.remove(&path);
+                    // An empty picture means ffmpeg gave up on the file; the entry
+                    // is released but there is nothing to draw.
+                    if thumb.width > 0 && thumb.height > 0 {
+                        self.thumbs.insert(path, thumb);
+                        self.thumbs_version += 1;
+                    }
+                }
             }
             UserEvent::Probe(path, duration) => {
+                self.diag(format!("probe {path} = {duration:.2}"));
                 if let Some(item) = self.state.items.iter_mut().find(|i| i.path == path) {
                     item.duration = duration;
+                }
+                if let Some(item) = self.state.history.iter_mut().find(|i| i.path == path) {
+                    item.duration = duration;
+                }
+                for l in &mut self.state.playlists {
+                    if let Some(item) = l.items.iter_mut().find(|i| i.path == path) {
+                        item.duration = duration;
+                    }
+                }
+                // The file on screen may still be waiting for mpv's own report;
+                // this one unblocks the bar straight away.
+                let playing = self
+                    .state
+                    .current
+                    .and_then(|i| self.state.items.get(i))
+                    .is_some_and(|i| i.path == path);
+                if playing && self.state.duration <= 0.0 {
+                    self.state.duration = duration;
+                    self.note_duration(duration);
                 }
                 self.thumbs_version += 1;
                 self.save_playlist();
@@ -3245,7 +3742,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 let mut over_volume = false;
                 if let Some(layout) = self.layout() {
-                    over_volume = layout.mute.contains(x, y) || (self.state.volume_open && layout.vol_pop.contains(x, y));
+                    // Dragging the slider keeps it up even when the pointer
+                    // wanders off its narrow column.
+                    over_volume = matches!(self.state.dragging, Some(Target::Volume(_)))
+                        || layout.mute.contains(x, y)
+                        || (self.state.volume_open && layout.vol_pop.contains(x, y));
                     match self.state.dragging {
                         Some(Target::Timeline(_)) => {
                             let f = layout.timeline_fraction(x);
@@ -3466,8 +3967,8 @@ impl ApplicationHandler<UserEvent> for App {
                         ("u", true) if shift => {
                             if let Some(c) = self.update.clone() {
                                 let proxy = self.proxy.clone();
-                                update::spawn_install(c, move |r| {
-                                    let _ = proxy.send_event(UserEvent::UpdateStarted(r));
+                                update::spawn_install(c, move |_r| {
+                                    let _ = proxy.send_event(UserEvent::UpdateStarted);
                                 });
                             }
                         }
@@ -3489,6 +3990,46 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // A gap here means the UI thread was blocked: that is exactly the
+        // "clicks do nothing for a few seconds" complaint.
+        let gap = self.last_tick.elapsed();
+        self.last_tick = Instant::now();
+        if gap >= Duration::from_millis(120) {
+            self.diag_slow(&format!("ui stall {} ms", gap.as_millis()));
+        }
+        // mpv did not report a duration within 1.5 s: only then spend disk time
+        // on ffprobe, so opening a big file on a slow disk is not made worse.
+        if let Some((started, asked)) = self.dur_wait
+            && !asked
+            && self.state.duration <= 0.0
+            && started.elapsed() >= Duration::from_millis(1500)
+        {
+            self.dur_wait = Some((started, true));
+            let path = self
+                .state
+                .current
+                .and_then(|i| self.state.items.get(i))
+                .map(|i| i.path.clone());
+            if let Some(path) = path {
+                self.diag_slow("mpv has no duration yet, asking ffprobe");
+                self.probed.insert(path.clone(), Instant::now());
+                let _ = self.probe_tx.send(path);
+            }
+        }
+        // Snapshot aid: one screenshot once a video frame exists, so mpv has
+        // something real to write out.
+        if std::env::var_os("QUARK_SHOT").is_some() && self.first_frame.is_some() && !self.shot_done {
+            self.shot_done = true;
+            self.screenshot();
+        }
+        if let Some(at) = self.seek_test
+            && self.first_frame.is_some()
+            && self.launched.elapsed().as_secs_f64() >= at
+        {
+            self.seek_test = None;
+            self.diag("auto seek to 0.5");
+            self.seek_fraction(0.5, true);
+        }
         if let Some(t) = self.pending_click
             && t.elapsed() >= DOUBLE_CLICK
         {
@@ -3529,6 +4070,10 @@ impl ApplicationHandler<UserEvent> for App {
             self.click(Target::List);
             self.flap = Some((iv, Instant::now() + iv));
         }
+        // Cheap when nothing changed, but it is what notices a playlist being
+        // expanded or a new file arriving, so it runs from the loop, not only
+        // from window events.
+        self.request_missing_metadata();
         self.refresh();
         let mut next: Option<Instant> = self.smoke_until;
         let mut consider = |t: Instant| next = Some(next.map_or(t, |n| n.min(t)));

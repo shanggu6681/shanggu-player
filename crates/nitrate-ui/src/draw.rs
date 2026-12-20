@@ -255,11 +255,10 @@ fn bottom_bar(v: &View, fonts: &Fonts) -> Option<Layer> {
     let ox = l.bar.x;
     let local = |r: Rect| Rect { x: r.x - ox, y: r.y - oy, ..r };
 
-    if v.remote {
-        fill(&mut p, rrect(0.0, l.bar.y - oy, l.bar.w, l.bar.h, 0.0), &solid(Color::from_rgba8(10, 10, 12, 255)));
-    } else {
-        vgrad(&mut p, vec![(0.0, Color::from_rgba8(0, 0, 0, 0)), (1.0, Color::from_rgba8(0, 0, 0, 200))]);
-    }
+    // One look everywhere: the picture fades into the bar. A solid slab for
+    // remote sessions used to make the same build look like two programs —
+    // black bar over RDP, translucent glass on the desktop.
+    vgrad(&mut p, vec![(0.0, Color::from_rgba8(0, 0, 0, 0)), (1.0, Color::from_rgba8(0, 0, 0, 200))]);
 
     let tl = local(l.timeline);
     let hover_tl = matches!(v.hover, Some(Target::Timeline(_)));
@@ -900,6 +899,40 @@ fn settings_dialog(v: &View, fonts: &Fonts) -> Option<Layer> {
                 }
                 let sw = Rect { x: r.x + r.w - 40.0 * s, y: r.y + 9.0 * s, w: 38.0 * s, h: 21.0 * s };
                 switch_pill(&mut p, sw, s, on > 0);
+            }
+            Kind::Folder => {
+                if !dup {
+                    fonts.draw(p.data_mut(), width, row.label, r.x, r.y + 18.0 * s, 12.5 * s, Weight::Regular, WHITE, 0.94);
+                }
+                // Under the label: the folder in use right now.
+                let value = if v.shot_dir.is_empty() {
+                    "默认：图片文件夹".to_owned()
+                } else {
+                    v.shot_dir.clone()
+                };
+                let text = ellipsize(fonts, &value, 10.5 * s, Weight::Regular, r.w - 130.0 * s);
+                fonts.draw(p.data_mut(), width, &text, r.x, r.y + 34.0 * s, 10.5 * s, Weight::Regular, WHITE, 0.42);
+                let caption = "选择文件夹";
+                let bw = fonts.measure(caption, 11.5 * s, Weight::Regular) + 26.0 * s;
+                let b = Rect { x: r.x + r.w - bw, y: r.center_y() - 13.0 * s, w: bw, h: 26.0 * s };
+                let hovered = v.hover == Some(Target::OptAction(idx));
+                fill(
+                    &mut p,
+                    rrect(b.x, b.y, b.w, b.h, 6.0 * s),
+                    &solid(if hovered { rgba(WHITE, 0.20) } else { rgba(WHITE, 0.11) }),
+                );
+                let tw = fonts.measure(caption, 11.5 * s, Weight::Regular);
+                fonts.draw(
+                    p.data_mut(),
+                    width,
+                    caption,
+                    b.center_x() - tw / 2.0,
+                    b.center_y() + 4.0 * s,
+                    11.5 * s,
+                    Weight::Regular,
+                    WHITE,
+                    0.95,
+                );
             }
             Kind::Action(caption) => {
                 if !dup {
@@ -1572,6 +1605,7 @@ fn playlist(v: &View, fonts: &Fonts, thumbs: &std::collections::HashMap<String, 
         fill(&mut p, rrect(nb.x, nb.y, nb.w, nb.h, 9.0 * s), &solid(rgba(WHITE, if on { 0.16 } else { 0.09 })));
         make_list_icon(&mut p, nb.center_x(), nb.center_y(), s, &solid(rgba(WHITE, if on { 1.0 } else { 0.8 })));
         list_menu_overlay(&mut p, v, fonts, ox);
+        sort_menu_overlay(&mut p, v, fonts, ox);
         ctx_menu_overlay(&mut p, v, fonts, ox);
         tooltip_overlay(&mut p, v, fonts, ox);
         return Some(layer(p, ox, 0.0));

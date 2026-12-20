@@ -53,6 +53,7 @@ pub enum Outcome {
     UpToDate,
     Skipped,
     /// Updates are off for this copy; the reason, for an explicit check.
+    #[allow(dead_code)]
     Off(String),
 }
 
@@ -143,6 +144,7 @@ pub fn spawn_install(c: Candidate, done: impl FnOnce(Result<(), String>) + Send 
 }
 
 /// What the status bar says about an available update.
+#[allow(dead_code)]
 pub fn notice(version: &Version) -> String {
     if installed() {
         format!("Shanggu Player {version} is available · Ctrl+Shift+U to install")
